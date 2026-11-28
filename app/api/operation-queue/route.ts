@@ -27,6 +27,11 @@ type LeadRow = {
   status: string | null;
 };
 
+type SupabaseConfig = {
+  url: string;
+  headers: Record<string, string>;
+};
+
 function safeEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
@@ -51,7 +56,7 @@ function isAuthorized(req: NextRequest): boolean {
   return safeEqual(provided, secret);
 }
 
-function getSupabaseConfig(): { url: string; headers: Record<string, string> } | null {
+function getSupabaseConfig(): SupabaseConfig | null {
   const rawUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() || "";
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || "";
   const url = rawUrl.replace(/\/+$/, "");
@@ -81,7 +86,7 @@ function sanitizeUuid(value: unknown): string {
 }
 
 async function fetchLeadsMap(
-  sb: { url: string; headers: Record<string, string> },
+  sb: SupabaseConfig,
   leadIds: string[]
 ): Promise> {
   const map = new Map<string, LeadRow>();
@@ -180,7 +185,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "JSON inválido." }, { status: 400 });
   }
 
-  // Fluxo A: bloqueio explícito de disparo quando confirmDispatch não é verdadeiro
   if (body.confirmDispatch !== undefined || body.dispatch === true) {
     if (body.confirmDispatch !== true) {
       return NextResponse.json(
@@ -242,7 +246,6 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Fluxo B: decisão humana (approved / rejected) sobre item em pending_approval
   const id = sanitizeUuid(body.id);
   const decision = typeof body.decision === "string" ? body.decision.trim() : "";
   const note = typeof body.note === "string" ? body.note.trim().slice(0, 400) : "";
