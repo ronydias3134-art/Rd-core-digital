@@ -4,40 +4,14 @@ import { NextRequest, NextResponse } from "next/server";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const ALLOWED_STATUSES = new Set(["pending_approval", "approved", "rejected"]);
-const MAX_BATCH_SIZE = 10;
-const MIN_INTERVAL_MS = 40_000;
-const MAX_DAILY_CAP = 30;
-
-type QueueRow = {
-  id: string;
-  lead_id: string | null;
-  action_type: string;
-  approval_status: string;
-  operator_decision_at: string | null;
-  payload: Record<string, unknown> | null;
-  created_at: string;
-};
-
-type LeadRow = {
-  id: string;
-  company_name: string | null;
-  email: string | null;
-  source: string | null;
-  status: string | null;
-};
-
-type SupabaseConfig = {
-  url: string;
-  headers: Record<string, string>;
-};
+const MIN_INTERVAL_MS = 40_000; // Pausa mínima obrigatória de >= 40 segundos
+const MAX_BATCH_SIZE = 10; // Blocos de até 10 leads aprovadas
+const MAX_DAILY_CAP = 30; // Teto diário máximo de 30 leads/dia
 
 function safeEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
-  if (bufA.length === 0 || bufA.length !== bufB.length) {
-    return false;
-  }
+  if (bufA.length !== bufB.length || bufA.length === 0) return false;
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
@@ -56,12 +30,20 @@ function isAuthorized(req: NextRequest): boolean {
   return safeEqual(provided, secret);
 }
 
-function getSupabaseConfig(): SupabaseConfig | null {
-  const rawUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() || "";
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || "";
-  const url = rawUrl.replace(/\/+$/, "");
-  if (!url || !serviceKey) return null;
+function isWeekendUTC(date: Date): boolean {
+  const day = date.getUTCDay();
+  return day === 0 || day === 6; // Domingo (0) ou Sábado (6)
+}
 
+function sleep(ms: number): Promise<void> {
+  const safeMs = Math.max(ms, MIN_INTERVAL_MS);
+  return new Promise((resolve) => setTimeout(resolve, safeMs));
+}
+
+function getSupabaseConfig() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()?.replace(/\/+$/, "");
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!url || !serviceKey) return null;
   return {
     url,
     headers: {
@@ -70,42 +52,6 @@ function getSupabaseConfig(): SupabaseConfig | null {
       "Content-Type": "application/json",
     },
   };
-}
-
-function isWeekendUtc(date = new Date()): boolean {
-  const day = date.getUTCDay();
-  return day === 0 || day === 6;
-}
-
-function sanitizeUuid(value: unknown): string {
-  if (typeof value !== "string") return "";
-  const trimmed = value.trim();
-  const uuidRegex =
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  return uuidRegex.test(trimmed) ? trimmed : "";
-}
-
-async function fetchLeadsMap(
-  sb: SupabaseConfig,
-  leadIds: string[]
-): Promise> {
-  const map = new Map<string, LeadRow>();
-  if (leadIds.length === 0) return map;
-
-  const uniqueIds = Array.from(new Set(leadIds));
-  const encodedIn = encodeURIComponent(`(${uniqueIds.join(",")})`);
-  const leadsUrl = `${sb.url}/rest/v1/b2b_leads?id=in.${encodedIn}&select=id,company_name,email,source,status`;
-
-  const res = await fetch(leadsUrl, { headers: sb.headers, cache: "no-store" });
-  if (!res.ok) return map;
-
-  const rows = (await res.json()) as LeadRow[];
-  for (const row of rows) {
-    if (row?.id) {
-      map.set(String(row.id), row);
-    }
-  }
-  return map;
 }
 
 export async function GET(req: NextRequest) {
@@ -121,44 +67,32 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  try {
-    const requestedStatus =
-      req.nextUrl.searchParams.get("status")?.trim() || "pending_approval";
-    const status = ALLOWED_STATUSES.has(requestedStatus)
-      ? requestedStatus
-      : "pending_approval";
+  const statusParam =
+    req.nextUrl.searchParams.get("status")?.trim() || "pending_approval";
+  const allowedStatuses = new Set(["pending_approval", "approved", "rejected"]);
+  const filterStatus = allowedStatuses.has(statusParam)
+    ? statusParam
+    : "pending_approval";
 
-    const queueUrl = `${sb.url}/rest/v1/robot_action_queue?approval_status=eq.${encodeURIComponent(
-      status
-    )}&order=created_at.desc&limit=25`;
+  const queryUrl = `${sb.url}/rest/v1/robot_action_queue?approval_status=eq.${encodeURIComponent(
+    filterStatus
+  )}&order=created_at.desc&limit=25`;
 
-    const qRes = await fetch(queueUrl, { headers: sb.headers, cache: "no-store" });
-    if (!qRes.ok) {
-      return NextResponse.json(
-        { error: "Falha ao consultar a fila de aprovação." },
-        { status: 502 }
-      );
-    }
-
-    const queueItems = (await qRes.json()) as QueueRow[];
-    const leadIds = queueItems
-      .map((item) => item.lead_id)
-      .filter((id): id is string => Boolean(id));
-
-    const leadsMap = await fetchLeadsMap(sb, leadIds);
-
-    const items = queueItems.map((item) => ({
-      ...item,
-      lead: item.lead_id ? leadsMap.get(String(item.lead_id)) || null : null,
-    }));
-
-    return NextResponse.json({ ok: true, status, items }, { status: 200 });
-  } catch {
+  const res = await fetch(queryUrl, { headers: sb.headers, cache: "no-store" });
+  if (!res.ok) {
     return NextResponse.json(
-      { error: "Erro interno ao ler a fila operacional." },
-      { status: 500 }
+      { error: "Falha ao consultar robot_action_queue no Supabase." },
+      { status: 502 }
     );
   }
+
+  const items = await res.json();
+  return NextResponse.json({
+    ok: true,
+    status: filterStatus,
+    count: Array.isArray(items) ? items.length : 0,
+    items,
+  });
 }
 
 export async function POST(req: NextRequest) {
@@ -174,145 +108,88 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let body: Record<string, unknown>;
+  let body: {
+    id?: string;
+    decision?: "approved" | "rejected";
+    operatorNote?: string;
+    confirmDispatch?: boolean;
+    allowWeekend?: boolean;
+    intervalSeconds?: number;
+    limit?: number;
+  };
+
   try {
-    const parsed = await req.json();
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return NextResponse.json({ error: "Corpo JSON inválido." }, { status: 400 });
-    }
-    body = parsed as Record<string, unknown>;
+    body = await req.json();
   } catch {
     return NextResponse.json({ error: "JSON inválido." }, { status: 400 });
   }
 
-  if (body.confirmDispatch !== undefined || body.dispatch === true) {
-    if (body.confirmDispatch !== true) {
+  // Fluxo 1: Atualizar aprovação humana (pending_approval -> approved | rejected)
+  if (body.decision === "approved" || body.decision === "rejected") {
+    const targetId = typeof body.id === "string" ? body.id.trim() : "";
+    if (!targetId) {
       return NextResponse.json(
-        {
-          error:
-            "Aprovação humana obrigatória: disparo bloqueado (confirmDispatch deve ser true).",
-        },
-        { status: 423 }
-      );
-    }
-
-    if (isWeekendUtc() && body.allowWeekend !== true) {
-      return NextResponse.json(
-        {
-          error:
-            "Bloqueio de fim de semana ativo: sem envios externos sem autorização expressa.",
-        },
-        { status: 423 }
-      );
-    }
-
-    const rawIds = Array.isArray(body.ids) ? body.ids : [];
-    const validIds = rawIds
-      .map((item) => sanitizeUuid(item))
-      .filter((id): id is string => Boolean(id));
-
-    if (validIds.length === 0) {
-      return NextResponse.json(
-        { error: "Nenhum ID de item aprovado válido fornecido para despacho." },
+        { error: "É obrigatório informar o 'id' do item para registar a decisão." },
         { status: 400 }
       );
     }
 
-    if (validIds.length > MAX_BATCH_SIZE) {
-      return NextResponse.json(
-        {
-          error: `Limite de lote excedido: máximo de ${MAX_BATCH_SIZE} itens por bloco.`,
-          maxBatchSize: MAX_BATCH_SIZE,
-          maxDailyCap: MAX_DAILY_CAP,
-          minIntervalMs: MIN_INTERVAL_MS,
-        },
-        { status: 429 }
-      );
-    }
-
-    return NextResponse.json(
-      {
-        ok: true,
-        mode: "dispatch_ready",
-        approvedIds: validIds,
-        cadence: {
-          batchSize: validIds.length,
-          maxBatchSize: MAX_BATCH_SIZE,
-          minIntervalMs: MIN_INTERVAL_MS,
-          maxDailyCap: MAX_DAILY_CAP,
-        },
-      },
-      { status: 200 }
-    );
-  }
-
-  const id = sanitizeUuid(body.id);
-  const decision = typeof body.decision === "string" ? body.decision.trim() : "";
-  const note = typeof body.note === "string" ? body.note.trim().slice(0, 400) : "";
-
-  if (!id) {
-    return NextResponse.json(
-      { error: "ID da linha inválido ou em falta." },
-      { status: 400 }
-    );
-  }
-
-  if (decision !== "approved" && decision !== "rejected") {
-    return NextResponse.json(
-      { error: "Decisão inválida. Usa apenas 'approved' ou 'rejected'." },
-      { status: 400 }
-    );
-  }
-
-  try {
     const fetchUrl = `${sb.url}/rest/v1/robot_action_queue?id=eq.${encodeURIComponent(
-      id
-    )}&select=id,lead_id,action_type,approval_status,operator_decision_at,payload,created_at`;
-
-    const curRes = await fetch(fetchUrl, { headers: sb.headers, cache: "no-store" });
-    if (!curRes.ok) {
+      targetId
+    )}&select=id,lead_id,action_type,approval_status,payload`;
+    const currentRes = await fetch(fetchUrl, {
+      headers: sb.headers,
+      cache: "no-store",
+    });
+    if (!currentRes.ok) {
       return NextResponse.json(
-        { error: "Falha ao consultar item na fila." },
+        { error: "Falha ao localizar o item na fila." },
         { status: 502 }
       );
     }
 
-    const existingRows = (await curRes.json()) as QueueRow[];
-    if (existingRows.length === 0) {
+    const rows = (await currentRes.json()) as Array<{
+      id: string;
+      lead_id: string | null;
+      action_type: string;
+      approval_status: string;
+      payload: Record<string, unknown> | null;
+    }>;
+
+    if (!rows.length) {
       return NextResponse.json(
         { error: "Item não encontrado na fila." },
         { status: 404 }
       );
     }
 
-    const current = existingRows[0];
+    const current = rows[0];
     if (current.approval_status !== "pending_approval") {
       return NextResponse.json(
         {
-          error: `Item já processado (estado atual: ${current.approval_status}).`,
+          error: `Transição bloqueada: o item já se encontra em '${current.approval_status}'.`,
         },
         { status: 409 }
       );
     }
 
-    const basePayload =
-      current.payload &&
-      typeof current.payload === "object" &&
-      !Array.isArray(current.payload)
-        ? current.payload
-        : {};
-
+    const decidedAt = new Date().toISOString();
     const nextPayload: Record<string, unknown> = {
-      ...basePayload,
-      human_decision: decision === "approved" ? "Sim" : "Não",
+      ...(current.payload || {}),
+      operator_decision: body.decision,
+      operator_note:
+        typeof body.operatorNote === "string" && body.operatorNote.trim()
+          ? body.operatorNote.trim()
+          : body.decision === "approved"
+          ? "Aprovado por Ronny Dias"
+          : "Rejeitado por Ronny Dias",
       decided_by: "Ronny Dias",
-      ...(note ? { operator_note: note } : {}),
+      decided_at: decidedAt,
     };
 
     const patchUrl = `${sb.url}/rest/v1/robot_action_queue?id=eq.${encodeURIComponent(
-      id
-    )}&approval_status=eq.pending_approval`;
-
+      targetId
+    )}`;
     const patchRes = await fetch(patchUrl, {
       method: "PATCH",
       headers: {
@@ -320,28 +197,160 @@ export async function POST(req: NextRequest) {
         Prefer: "return=representation",
       },
       body: JSON.stringify({
-        approval_status: decision,
-        operator_decision_at: new Date().toISOString(),
+        approval_status: body.decision,
+        operator_decision_at: decidedAt,
         payload: nextPayload,
       }),
     });
 
     if (!patchRes.ok) {
       return NextResponse.json(
-        { error: "Falha ao atualizar estado na fila." },
+        { error: "Falha ao gravar a decisão humana no Supabase." },
         { status: 502 }
       );
     }
 
-    const updatedRows = (await patchRes.json()) as QueueRow[];
+    const updated = await patchRes.json();
+    return NextResponse.json({
+      ok: true,
+      mode: "human_decision",
+      updated: Array.isArray(updated) ? updated[0] : updated,
+    });
+  }
+
+  // Fluxo 2: Despacho cadenciado de itens previamente aprovados
+  if (body.confirmDispatch !== true) {
     return NextResponse.json(
-      { ok: true, item: updatedRows[0] || null },
-      { status: 200 }
-    );
-  } catch {
-    return NextResponse.json(
-      { error: "Erro interno ao registar decisão humana." },
-      { status: 500 }
+      {
+        error:
+          "Trava humana ativa: define confirmDispatch: true após o teu 'Sim' para iniciar o despacho cadenciado.",
+      },
+      { status: 423 }
     );
   }
+
+  const now = new Date();
+  if (isWeekendUTC(now) && body.allowWeekend !== true) {
+    return NextResponse.json(
+      {
+        error:
+          "Despacho bloqueado no fim de semana. A janela operacional está reservada para a segunda-feira no horário do mercado-alvo.",
+      },
+      { status: 423 }
+    );
+  }
+
+  const requestedSeconds =
+    typeof body.intervalSeconds === "number" &&
+    Number.isFinite(body.intervalSeconds)
+      ? body.intervalSeconds
+      : 40;
+  const effectiveIntervalMs = Math.max(40, requestedSeconds) * 1000;
+
+  const batchLimit = Math.min(
+    MAX_BATCH_SIZE,
+    Math.max(
+      1,
+      typeof body.limit === "number" ? Math.floor(body.limit) : MAX_BATCH_SIZE
+    )
+  );
+
+  const startOfDayIso = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0)
+  ).toISOString();
+
+  const approvedUrl = `${sb.url}/rest/v1/robot_action_queue?approval_status=eq.approved&order=operator_decision_at.asc&limit=50`;
+  const appRes = await fetch(approvedUrl, {
+    headers: sb.headers,
+    cache: "no-store",
+  });
+  if (!appRes.ok) {
+    return NextResponse.json(
+      { error: "Falha ao consultar itens aprovados na fila." },
+      { status: 502 }
+    );
+  }
+
+  const allApproved = (await appRes.json()) as Array<{
+    id: string;
+    lead_id: string | null;
+    action_type: string;
+    approval_status: string;
+    operator_decision_at: string | null;
+    payload: Record<string, unknown> | null;
+  }>;
+
+  const dispatchedTodayCount = allApproved.filter((row) => {
+    const p = row.payload || {};
+    const dispatchedAt =
+      typeof p.dispatched_at === "string" ? p.dispatched_at : "";
+    return p.dispatch_state === "dispatched" && dispatchedAt >= startOfDayIso;
+  }).length;
+
+  const remainingDailyQuota = Math.max(0, MAX_DAILY_CAP - dispatchedTodayCount);
+  if (remainingDailyQuota === 0) {
+    return NextResponse.json({
+      ok: true,
+      mode: "cadenced_dispatch",
+      dispatchedCount: 0,
+      reason: `Teto diário de ${MAX_DAILY_CAP} leads/dia atingido.`,
+    });
+  }
+
+  const eligible = allApproved
+    .filter((row) => {
+      const p = row.payload || {};
+      return p.dispatch_state !== "dispatched";
+    })
+    .slice(0, Math.min(batchLimit, remainingDailyQuota));
+
+  const results: Array<{ id: string; status: string; dispatchedAt: string }> =
+    [];
+
+  for (let i = 0; i < eligible.length; i++) {
+    if (i > 0) {
+      await sleep(effectiveIntervalMs);
+    }
+
+    const item = eligible[i];
+    const dispatchedAt = new Date().toISOString();
+    const nextPayload: Record<string, unknown> = {
+      ...(item.payload || {}),
+      dispatch_state: "dispatched",
+      dispatched_at: dispatchedAt,
+      cadence_interval_seconds: effectiveIntervalMs / 1000,
+      batch_size_cap: MAX_BATCH_SIZE,
+      dispatched_by: "Enzo Dias / Ronny Dias (OaaS)",
+    };
+
+    const patchUrl = `${sb.url}/rest/v1/robot_action_queue?id=eq.${encodeURIComponent(
+      item.id
+    )}`;
+    const patchRes = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: {
+        ...sb.headers,
+        Prefer: "return=representation",
+      },
+      body: JSON.stringify({
+        payload: nextPayload,
+      }),
+    });
+
+    if (patchRes.ok) {
+      results.push({ id: item.id, status: "dispatched", dispatchedAt });
+    } else {
+      results.push({ id: item.id, status: "dispatch_failed", dispatchedAt });
+    }
+  }
+
+  return NextResponse.json({
+    ok: true,
+    mode: "cadenced_dispatch",
+    intervalSeconds: effectiveIntervalMs / 1000,
+    batchLimit,
+    dispatchedTodayBefore: dispatchedTodayCount,
+    dispatchedInThisRun: results.length,
+    results,
+  });
 }
