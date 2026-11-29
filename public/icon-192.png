@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="UTF-8" />
+  <title>Gerar icon-192.png</title>
+</head>
+<body style="background:#0b1120;color:#f8fafc;font-family:system-ui,sans-serif;padding:24px;text-align:center;">
+  <h2>Gerador · icon-192.png</h2>
+  <canvas id="canvas192" width="192" height="192" style="border-radius:24px;border:1px solid #334155;"></canvas>
+  <br /><br />
+  <button id="btnDownload192" style="background:#38bdf8;color:#062538;border:0;border-radius:10px;padding:12px 18px;font-weight:700;font-size:1rem;cursor:pointer;">
+    Baixar icon-192.png
+  </button>
+
+  <script>
+    const canvas = document.getElementById("canvas192");
+    const ctx = canvas.getContext("2d");
+
+    ctx.fillStyle = "#0b1120";
+    ctx.fillRect(0, 0, 192, 192);
+
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 8;
+    ctx.strokeRect(14, 14, 164, 164);
+
+    ctx.fillStyle = "#38bdf8";
+    ctx.font = "bold 62px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("RD", 96, 86);
+
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "bold 20px system-ui, sans-serif";
+    ctx.fillText("ENZO", 96, 134);
+
+    document.getElementById("btnDownload192").addEventListener("click", () => {
+      const link = document.createElement("a");
+      link.download = "icon-192.png";
+      link.href = canvas.toDataURL("image/png");
+      link.click();
+    });
+  </script>
+</body>
+</html>
