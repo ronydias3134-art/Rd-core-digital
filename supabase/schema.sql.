@@ -1,0 +1,35 @@
+-- Esquema base extraído do projeto Supabase (Fase 1 - Item 6)
+-- Nota: apenas registo do estado atual; sem criação de novas tabelas ou alterações.
+
+CREATE OR REPLACE FUNCTION public.executar_producao_autonoma()
+ RETURNS void
+ LANGUAGE plpgsql
+AS $function$
+DECLARE
+    reg RECORD;
+    agent_state TEXT;
+BEGIN
+    FOR reg IN SELECT id, agent_name FROM queue WHERE status = 'pending' AND scheduled_for <= NOW() LOOP
+        SELECT status INTO agent_state FROM agents_status WHERE agent_name = reg.agent_name;
+
+        IF agent_state = 'killed' THEN
+            UPDATE queue
+            SET status = 'killed'
+            WHERE id = reg.id;
+            CONTINUE;
+        END IF;
+
+        IF agent_state = 'paused' THEN
+            CONTINUE;
+        END IF;
+
+        UPDATE queue
+        SET status = 'processing'
+        WHERE id = reg.id;
+
+        UPDATE queue
+        SET status = 'completed'
+        WHERE id = reg.id;
+    END LOOP;
+END;
+$function$;
