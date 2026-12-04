@@ -1,0 +1,15 @@
+# Inventário Estrutural do Esquema `public` — Comando RD
+
+- **Projeto / Ecossistema:** Comando RD (agente central: Enzo)
+- **Infraestrutura associada:** Vercel e Supabase
+- **Escopo do esquema `public`:** 32 tabelas confirmadas no estado atual da base de dados
+- **Política de governança (Fase 1):** registo documental apenas; sem alteração de esquema, sem criação de tabelas ou novos registos e sem expansão operacional
+
+## Funções registadas no esquema `public`
+
+- `public.executar_producao_autonoma()` — documentada em `supabase/schema.sql`
+
+## Tabelas do esquema `public` (32 confirmadas)
+
+- Total confirmado no esquema `public`: **32 tabelas** (registo estrutural do estado atual sem criação de objetos adicionais).
+- Tabelas auditadas e referenciadas no contexto operacional atual: `queue` e `agents_status`.
