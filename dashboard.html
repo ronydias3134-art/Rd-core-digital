@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>RD Core Digital - Painel Operacional</title>
+    <title>Comando RD - Painel Operacional</title>
     <!-- Supabase CDN -->
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <style>
@@ -46,7 +46,7 @@
 <body>
     <div class="container">
         <div class="header-bar">
-            <div class="title"><span class="status-dot"></span> PAINEL OPERACIONAL</div>
+            <div class="title"><span class="status-dot"></span> COMANDO RD — PAINEL OPERACIONAL</div>
             <span class="version-badge">DASHBOARD v20.2</span>
         </div>
 
@@ -59,13 +59,14 @@
             </div>
             <div style="margin-top: 10px;">
                 <ul id="dashTaskList">
-                    <li>A carregar dados do Supabase...</li>
+                    <li>A carregar dados...</li>
                 </ul>
             </div>
         </div>
     </div>
 
     <script>
+        // Configuração — Comando RD
         const SUPABASE_URL = 'https://uadnfsmlabucptikpgpo.supabase.co';
         const SUPABASE_ANON_KEY = 'Sb_publishable_VWA5sqc8cTqYQYopTxFe2A_exXLszA5';
         const supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
