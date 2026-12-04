@@ -1,4 +1,4 @@
--- Esquema base extraído do projeto Supabase (Fase 1 - Item 6)
+-- Comando RD — Esquema base extraído da base de dados (Fase 1)
 -- Nota: apenas registo do estado atual; sem criação de novas tabelas ou alterações.
 
 CREATE OR REPLACE FUNCTION public.executar_producao_autonoma()
