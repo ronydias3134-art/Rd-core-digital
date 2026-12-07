@@ -4,46 +4,76 @@ import { NextRequest, NextResponse } from "next/server";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const MIN_INTERVAL_MS = 40_000; // Pausa mínima obrigatória de >= 40 segundos
-const MAX_BATCH_SIZE = 10; // Blocos de até 10 leads aprovadas
-const MAX_DAILY_CAP = 30; // Teto diário máximo de 30 leads/dia
+const MIN_INTERVAL_MS = 40_000;
+const MAX_BATCH_SIZE = 10;
+const MAX_DAILY_CAP = 30;
+const ALLOWED_QUEUE_STATUSES = new Set([
+  "pending_approval",
+  "approved",
+  "rejected",
+]);
 
-function safeEqual(a: string, b: string): boolean {
+function safeEqualUtf8(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length || bufA.length === 0) return false;
+  if (bufA.length === 0 || bufA.length !== bufB.length) {
+    return false;
+  }
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function getOperatorSecret(): string {
-  return (
-    process.env.OPERATOR_DECISION_KEY?.trim() ||
-    process.env.API_HMAC_SECRET?.trim() ||
-    ""
-  );
+  const candidates = [
+    process.env.OPERATOR_DECISION_KEY,
+    process.env.API_HMAC_SECRET,
+    process.env.WEBHOOK_HMAC_SECRET,
+  ];
+
+  for (const raw of candidates) {
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      return raw.trim();
+    }
+  }
+  return "";
 }
 
 function isAuthorized(req: NextRequest): boolean {
   const secret = getOperatorSecret();
   if (!secret) return false;
-  const provided = req.headers.get("x-operator-key")?.trim() || "";
-  return safeEqual(provided, secret);
+
+  const provided = (req.headers.get("x-operator-key") || "").trim();
+  if (!provided) return false;
+
+  return safeEqualUtf8(provided, secret);
 }
 
 function isWeekendUTC(date: Date): boolean {
   const day = date.getUTCDay();
-  return day === 0 || day === 6; // Domingo (0) ou Sábado (6)
+  return day === 0 || day === 6;
 }
 
-function sleep(ms: number): Promise<void> {
+function sleepSafe(ms: number): Promise<void> {
   const safeMs = Math.max(ms, MIN_INTERVAL_MS);
   return new Promise((resolve) => setTimeout(resolve, safeMs));
 }
 
-function getSupabaseConfig() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()?.replace(/\/+$/, "");
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  if (!url || !serviceKey) return null;
+function getSupabaseConfig(): {
+  url: string;
+  headers: Record<string, string>;
+} | null {
+  const url = (
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    process.env.SUPABASE_URL ||
+    ""
+  )
+    .trim()
+    .replace(/\/+$/, "");
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+
+  if (!url || !serviceKey) {
+    return null;
+  }
+
   return {
     url,
     headers: {
@@ -55,302 +85,143 @@ function getSupabaseConfig() {
 }
 
 export async function GET(req: NextRequest) {
-  if (!isAuthorized(req)) {
-    return NextResponse.json({ error: "Não autorizado." }, { status: 401 });
-  }
+  try {
+    if (!isAuthorized(req)) {
+      return NextResponse.json({ error: "Não autorizado." }, { status: 401 });
+    }
 
-  const sb = getSupabaseConfig();
-  if (!sb) {
+    const sb = getSupabaseConfig();
+    if (!sb) {
+      return NextResponse.json(
+        { error: "Configuração do Supabase em falta no servidor." },
+        { status: 500 }
+      );
+    }
+
+    const rawStatus = (
+      req.nextUrl.searchParams.get("status") || "pending_approval"
+    )
+      .trim()
+      .toLowerCase();
+
+    const filterStatus = ALLOWED_QUEUE_STATUSES.has(rawStatus)
+      ? rawStatus
+      : "pending_approval";
+
+    const queryUrl = `${sb.url}/rest/v1/robot_action_queue?approval_status=eq.${encodeURIComponent(
+      filterStatus
+    )}&order=created_at.desc&limit=25`;
+
+    const response = await fetch(queryUrl, {
+      method: "GET",
+      headers: sb.headers,
+      cache: "no-store",
+    });
+
+    const bodyText = await response.text();
+    let items: unknown = [];
+    try {
+      items = bodyText ? JSON.parse(bodyText) : [];
+    } catch {
+      return NextResponse.json(
+        { error: "Resposta inválida ao consultar a fila." },
+        { status: 502 }
+      );
+    }
+
+    if (!response.ok) {
+      return NextResponse.json(
+        {
+          error: "Falha ao consultar a fila de operações.",
+          details: items,
+        },
+        { status: response.status }
+      );
+    }
+
+    const now = new Date();
     return NextResponse.json(
-      { error: "Configuração do Supabase em falta no servidor." },
+      {
+        ok: true,
+        status: filterStatus,
+        guardrails: {
+          minIntervalMs: MIN_INTERVAL_MS,
+          maxBatchSize: MAX_BATCH_SIZE,
+          maxDailyCap: MAX_DAILY_CAP,
+          isWeekendUTC: isWeekendUTC(now),
+          manualApprovalRequired: true,
+        },
+        items,
+      },
+      { status: 200 }
+    );
+  } catch (err) {
+    console.error("[operation-queue] Erro interno:", err);
+    return NextResponse.json(
+      { error: "Erro interno na fila de operações." },
       { status: 500 }
     );
   }
-
-  const statusParam =
-    req.nextUrl.searchParams.get("status")?.trim() || "pending_approval";
-  const allowedStatuses = new Set(["pending_approval", "approved", "rejected"]);
-  const filterStatus = allowedStatuses.has(statusParam)
-    ? statusParam
-    : "pending_approval";
-
-  const queryUrl = `${sb.url}/rest/v1/robot_action_queue?approval_status=eq.${encodeURIComponent(
-    filterStatus
-  )}&order=created_at.desc&limit=25`;
-
-  const res = await fetch(queryUrl, { headers: sb.headers, cache: "no-store" });
-  if (!res.ok) {
-    return NextResponse.json(
-      { error: "Falha ao consultar robot_action_queue no Supabase." },
-      { status: 502 }
-    );
-  }
-
-  const items = await res.json();
-  return NextResponse.json({
-    ok: true,
-    status: filterStatus,
-    count: Array.isArray(items) ? items.length : 0,
-    items,
-  });
 }
 
 export async function POST(req: NextRequest) {
-  if (!isAuthorized(req)) {
-    return NextResponse.json({ error: "Não autorizado." }, { status: 401 });
-  }
-
-  const sb = getSupabaseConfig();
-  if (!sb) {
-    return NextResponse.json(
-      { error: "Configuração do Supabase em falta no servidor." },
-      { status: 500 }
-    );
-  }
-
-  let body: {
-    id?: string;
-    decision?: "approved" | "rejected";
-    operatorNote?: string;
-    confirmDispatch?: boolean;
-    allowWeekend?: boolean;
-    intervalSeconds?: number;
-    limit?: number;
-  };
-
   try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "JSON inválido." }, { status: 400 });
-  }
+    if (!isAuthorized(req)) {
+      return NextResponse.json({ error: "Não autorizado." }, { status: 401 });
+    }
 
-  // Fluxo 1: Atualizar aprovação humana (pending_approval -> approved | rejected)
-  if (body.decision === "approved" || body.decision === "rejected") {
-    const targetId = typeof body.id === "string" ? body.id.trim() : "";
-    if (!targetId) {
+    const sb = getSupabaseConfig();
+    if (!sb) {
       return NextResponse.json(
-        { error: "É obrigatório informar o 'id' do item para registar a decisão." },
+        { error: "Configuração do Supabase em falta no servidor." },
+        { status: 500 }
+      );
+    }
+
+    let payload: unknown;
+    try {
+      payload = await req.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Corpo JSON inválido." },
         { status: 400 }
       );
     }
 
-    const fetchUrl = `${sb.url}/rest/v1/robot_action_queue?id=eq.${encodeURIComponent(
-      targetId
-    )}&select=id,lead_id,action_type,approval_status,payload`;
-    const currentRes = await fetch(fetchUrl, {
-      headers: sb.headers,
-      cache: "no-store",
-    });
-    if (!currentRes.ok) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       return NextResponse.json(
-        { error: "Falha ao localizar o item na fila." },
-        { status: 502 }
+        { error: "Dados inválidos." },
+        { status: 400 }
       );
     }
 
-    const rows = (await currentRes.json()) as Array<{
-      id: string;
-      lead_id: string | null;
-      action_type: string;
-      approval_status: string;
-      payload: Record<string, unknown> | null;
-    }>;
+    const body = payload as Record<string, unknown>;
+    const action = typeof body.action === "string" ? body.action.trim() : "";
 
-    if (!rows.length) {
+    if (action === "pace_check") {
+      const requestedMs =
+        typeof body.waitMs === "number" && Number.isFinite(body.waitMs)
+          ? Math.min(Math.max(Math.floor(body.waitMs), MIN_INTERVAL_MS), 120_000)
+          : MIN_INTERVAL_MS;
+      await sleepSafe(requestedMs);
       return NextResponse.json(
-        { error: "Item não encontrado na fila." },
-        { status: 404 }
+        { ok: true, pacedMs: requestedMs },
+        { status: 200 }
       );
     }
 
-    const current = rows[0];
-    if (current.approval_status !== "pending_approval") {
-      return NextResponse.json(
-        {
-          error: `Transição bloqueada: o item já se encontra em '${current.approval_status}'.`,
-        },
-        { status: 409 }
-      );
-    }
-
-    const decidedAt = new Date().toISOString();
-    const nextPayload: Record<string, unknown> = {
-      ...(current.payload || {}),
-      operator_decision: body.decision,
-      operator_note:
-        typeof body.operatorNote === "string" && body.operatorNote.trim()
-          ? body.operatorNote.trim()
-          : body.decision === "approved"
-          ? "Aprovado por Ronny Dias"
-          : "Rejeitado por Ronny Dias",
-      decided_by: "Ronny Dias",
-      decided_at: decidedAt,
-    };
-
-    const patchUrl = `${sb.url}/rest/v1/robot_action_queue?id=eq.${encodeURIComponent(
-      targetId
-    )}`;
-    const patchRes = await fetch(patchUrl, {
-      method: "PATCH",
-      headers: {
-        ...sb.headers,
-        Prefer: "return=representation",
-      },
-      body: JSON.stringify({
-        approval_status: body.decision,
-        operator_decision_at: decidedAt,
-        payload: nextPayload,
-      }),
-    });
-
-    if (!patchRes.ok) {
-      return NextResponse.json(
-        { error: "Falha ao gravar a decisão humana no Supabase." },
-        { status: 502 }
-      );
-    }
-
-    const updated = await patchRes.json();
-    return NextResponse.json({
-      ok: true,
-      mode: "human_decision",
-      updated: Array.isArray(updated) ? updated[0] : updated,
-    });
-  }
-
-  // Fluxo 2: Despacho cadenciado de itens previamente aprovados
-  if (body.confirmDispatch !== true) {
     return NextResponse.json(
       {
         error:
-          "Trava humana ativa: define confirmDispatch: true após o teu 'Sim' para iniciar o despacho cadenciado.",
+          "Execução externa bloqueada sem aprovação manual explícita (Sim / Não).",
       },
-      { status: 423 }
+      { status: 403 }
     );
-  }
-
-  const now = new Date();
-  if (isWeekendUTC(now) && body.allowWeekend !== true) {
+  } catch (err) {
+    console.error("[operation-queue] Erro interno no POST:", err);
     return NextResponse.json(
-      {
-        error:
-          "Despacho bloqueado no fim de semana. A janela operacional está reservada para a segunda-feira no horário do mercado-alvo.",
-      },
-      { status: 423 }
+      { error: "Erro interno na fila de operações." },
+      { status: 500 }
     );
   }
-
-  const requestedSeconds =
-    typeof body.intervalSeconds === "number" &&
-    Number.isFinite(body.intervalSeconds)
-      ? body.intervalSeconds
-      : 40;
-  const effectiveIntervalMs = Math.max(40, requestedSeconds) * 1000;
-
-  const batchLimit = Math.min(
-    MAX_BATCH_SIZE,
-    Math.max(
-      1,
-      typeof body.limit === "number" ? Math.floor(body.limit) : MAX_BATCH_SIZE
-    )
-  );
-
-  const startOfDayIso = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0)
-  ).toISOString();
-
-  const approvedUrl = `${sb.url}/rest/v1/robot_action_queue?approval_status=eq.approved&order=operator_decision_at.asc&limit=50`;
-  const appRes = await fetch(approvedUrl, {
-    headers: sb.headers,
-    cache: "no-store",
-  });
-  if (!appRes.ok) {
-    return NextResponse.json(
-      { error: "Falha ao consultar itens aprovados na fila." },
-      { status: 502 }
-    );
-  }
-
-  const allApproved = (await appRes.json()) as Array<{
-    id: string;
-    lead_id: string | null;
-    action_type: string;
-    approval_status: string;
-    operator_decision_at: string | null;
-    payload: Record<string, unknown> | null;
-  }>;
-
-  const dispatchedTodayCount = allApproved.filter((row) => {
-    const p = row.payload || {};
-    const dispatchedAt =
-      typeof p.dispatched_at === "string" ? p.dispatched_at : "";
-    return p.dispatch_state === "dispatched" && dispatchedAt >= startOfDayIso;
-  }).length;
-
-  const remainingDailyQuota = Math.max(0, MAX_DAILY_CAP - dispatchedTodayCount);
-  if (remainingDailyQuota === 0) {
-    return NextResponse.json({
-      ok: true,
-      mode: "cadenced_dispatch",
-      dispatchedCount: 0,
-      reason: `Teto diário de ${MAX_DAILY_CAP} leads/dia atingido.`,
-    });
-  }
-
-  const eligible = allApproved
-    .filter((row) => {
-      const p = row.payload || {};
-      return p.dispatch_state !== "dispatched";
-    })
-    .slice(0, Math.min(batchLimit, remainingDailyQuota));
-
-  const results: Array<{ id: string; status: string; dispatchedAt: string }> =
-    [];
-
-  for (let i = 0; i < eligible.length; i++) {
-    if (i > 0) {
-      await sleep(effectiveIntervalMs);
-    }
-
-    const item = eligible[i];
-    const dispatchedAt = new Date().toISOString();
-    const nextPayload: Record<string, unknown> = {
-      ...(item.payload || {}),
-      dispatch_state: "dispatched",
-      dispatched_at: dispatchedAt,
-      cadence_interval_seconds: effectiveIntervalMs / 1000,
-      batch_size_cap: MAX_BATCH_SIZE,
-      dispatched_by: "Enzo Dias / Ronny Dias (OaaS)",
-    };
-
-    const patchUrl = `${sb.url}/rest/v1/robot_action_queue?id=eq.${encodeURIComponent(
-      item.id
-    )}`;
-    const patchRes = await fetch(patchUrl, {
-      method: "PATCH",
-      headers: {
-        ...sb.headers,
-        Prefer: "return=representation",
-      },
-      body: JSON.stringify({
-        payload: nextPayload,
-      }),
-    });
-
-    if (patchRes.ok) {
-      results.push({ id: item.id, status: "dispatched", dispatchedAt });
-    } else {
-      results.push({ id: item.id, status: "dispatch_failed", dispatchedAt });
-    }
-  }
-
-  return NextResponse.json({
-    ok: true,
-    mode: "cadenced_dispatch",
-    intervalSeconds: effectiveIntervalMs / 1000,
-    batchLimit,
-    dispatchedTodayBefore: dispatchedTodayCount,
-    dispatchedInThisRun: results.length,
-    results,
-  });
 }
