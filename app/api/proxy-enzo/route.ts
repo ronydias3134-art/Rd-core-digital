@@ -2,20 +2,47 @@ import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-const VALID_STATUSES = new Set(["pending", "contacted", "qualified"]);
+const ALLOWED_LEAD_STATUSES = new Set([
+  "pending",
+  "contacted",
+  "qualified",
+  "closed",
+  "rejected",
+]);
 
-function getHmacSecret(): string | null {
-  const secret =
-    process.env.API_HMAC_SECRET ||
-    process.env.WEBHOOK_HMAC_SECRET ||
-    process.env.WEBHOOK_SECRET;
-  return secret && secret.trim() ? secret.trim() : null;
+function resolveHmacSecret(): string | null {
+  const candidates = [
+    process.env.API_HMAC_SECRET,
+    process.env.WEBHOOK_HMAC_SECRET,
+    process.env.WEBHOOK_SECRET,
+  ];
+
+  for (const raw of candidates) {
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      return raw.trim();
+    }
+  }
+  return null;
+}
+
+function readOptionalText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value.trim();
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function signPayload(rawBody: string, secret: string): string {
+  return crypto
+    .createHmac("sha256", secret)
+    .update(rawBody, "utf8")
+    .digest("hex");
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const secret = getHmacSecret();
+    const secret = resolveHmacSecret();
     if (!secret) {
       return NextResponse.json(
         { error: "Segredo HMAC não configurado no servidor." },
@@ -23,21 +50,29 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const incoming = await req.json();
-    if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Corpo JSON inválido." },
+        { status: 400 }
+      );
+    }
+
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
       return NextResponse.json(
         { error: "Dados inválidos." },
         { status: 400 }
       );
     }
 
+    const input = body as Record<string, unknown>;
     const companyName =
-      typeof incoming.company_name === "string"
-        ? incoming.company_name.trim()
-        : typeof incoming.company === "string"
-          ? incoming.company.trim()
-          : "";
-    const email = typeof incoming.email === "string" ? incoming.email.trim() : "";
+      readOptionalText(input.company_name) ||
+      readOptionalText(input.company) ||
+      "";
+    const email = readOptionalText(input.email) || "";
 
     if (!companyName || !email) {
       return NextResponse.json(
@@ -46,58 +81,72 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const rawStatus =
-      typeof incoming.status === "string" ? incoming.status.trim() : "";
-    const status = VALID_STATUSES.has(rawStatus) ? rawStatus : "pending";
+    const requestedStatus = (
+      readOptionalText(input.status) || "pending"
+    ).toLowerCase();
+    const status = ALLOWED_LEAD_STATUSES.has(requestedStatus)
+      ? requestedStatus
+      : "pending";
 
-    const payload: Record<string, string> = {
+    const outboundPayload: Record<string, string> = {
       company_name: companyName,
       email,
       status,
-      origem:
-        typeof incoming.origem === "string" && incoming.origem.trim()
-          ? incoming.origem.trim()
-          : "enzo-ui",
+      origem: readOptionalText(input.origem) || "enzo-ui",
     };
 
-    if (typeof incoming.decision_maker === "string" && incoming.decision_maker.trim()) {
-      payload.decision_maker = incoming.decision_maker.trim();
-    }
-    if (typeof incoming.website === "string" && incoming.website.trim()) {
-      payload.website = incoming.website.trim();
-    }
-    if (typeof incoming.notes === "string" && incoming.notes.trim()) {
-      payload.notes = incoming.notes.trim();
+    const decisionMaker = readOptionalText(input.decision_maker);
+    if (decisionMaker) {
+      outboundPayload.decision_maker = decisionMaker;
     }
 
-    const rawBody = JSON.stringify(payload);
-    const signature = crypto
-      .createHmac("sha256", secret)
-      .update(rawBody, "utf8")
-      .digest("hex");
+    const website = readOptionalText(input.website);
+    if (website) {
+      outboundPayload.website = website;
+    }
 
-    const origin = req.nextUrl.origin || "https://rd-core-digital.vercel.app";
-    const upstream = await fetch(`${origin}/api/secure-endpoint`, {
+    const notes = readOptionalText(input.notes);
+    if (notes) {
+      outboundPayload.notes = notes;
+    }
+
+    const serializedBody = JSON.stringify(outboundPayload);
+    const hmacHex = signPayload(serializedBody, secret);
+
+    const baseOrigin =
+      req.nextUrl.origin || "https://rd-core-digital.vercel.app";
+    const endpointUrl = new URL("/api/secure-endpoint", baseOrigin).toString();
+
+    const response = await fetch(endpointUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-signature-256": signature,
+        "x-signature-256": `sha256=${hmacHex}`,
       },
-      body: rawBody,
+      body: serializedBody,
+      cache: "no-store",
     });
 
-    const rawText = await upstream.text();
-    let data: unknown;
+    const rawText = await response.text();
+    let parsedBody: unknown = rawText;
     try {
-      data = rawText ? JSON.parse(rawText) : {};
+      parsedBody = rawText ? JSON.parse(rawText) : {};
     } catch {
-      data = { error: rawText || "Resposta não-JSON do servidor." };
+      parsedBody = { raw: rawText };
     }
 
-    return NextResponse.json(data, { status: upstream.status });
-  } catch (err) {
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Erro interno no proxy." },
+      {
+        ok: response.ok,
+        status: response.status,
+        data: parsedBody,
+      },
+      { status: response.ok ? 200 : response.status }
+    );
+  } catch (error) {
+    console.error("[proxy-enzo] Falha no encaminhamento:", error);
+    return NextResponse.json(
+      { error: "Erro interno no proxy do Enzo." },
       { status: 500 }
     );
   }
