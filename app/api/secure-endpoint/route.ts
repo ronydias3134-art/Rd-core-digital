@@ -1,161 +1,153 @@
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-const ALLOWED_LEAD_FIELDS = new Set([
-  "company_name",
-  "nome",
-  "decision_maker",
-  "email",
-  "website",
-  "status",
-  "notes",
-  "origem",
+const ALLOWED_LEAD_STATUSES = new Set([
+  "pending",
+  "contacted",
+  "qualified",
+  "closed",
+  "rejected",
 ]);
 
-function getHmacSecret(): string | null {
-  const secret =
-    process.env.API_HMAC_SECRET ||
-    process.env.WEBHOOK_HMAC_SECRET ||
-    process.env.WEBHOOK_SECRET;
-  return secret && secret.trim() ? secret.trim() : null;
+function resolveHmacSecret(): string | null {
+  const candidates = [
+    process.env.API_HMAC_SECRET,
+    process.env.WEBHOOK_HMAC_SECRET,
+    process.env.WEBHOOK_SECRET,
+  ];
+
+  for (const raw of candidates) {
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      return raw.trim();
+    }
+  }
+  return null;
 }
 
-function verifyHmacSignature(rawBody: string, signatureHeader: string | null): boolean {
-  const secret = getHmacSecret();
-  if (!secret || !signatureHeader) return false;
+function readOptionalText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value.trim();
+  return cleaned.length > 0 ? cleaned : undefined;
+}
 
-  const cleanSig = signatureHeader.replace(/^sha256=/i, "").trim();
-  if (!cleanSig) return false;
-
-  const expectedHex = crypto
+function signPayload(rawBody: string, secret: string): string {
+  return crypto
     .createHmac("sha256", secret)
     .update(rawBody, "utf8")
     .digest("hex");
-
-  const expectedBuf = Buffer.from(expectedHex, "utf8");
-  const actualBuf = Buffer.from(cleanSig, "utf8");
-
-  if (expectedBuf.length !== actualBuf.length) return false;
-  return crypto.timingSafeEqual(expectedBuf, actualBuf);
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const rawBody = await req.text();
-    const signature =
-      req.headers.get("x-signature-256") ||
-      req.headers.get("x-hmac-signature") ||
-      req.headers.get("x-signature");
-
-    if (!verifyHmacSignature(rawBody, signature)) {
+    const secret = resolveHmacSecret();
+    if (!secret) {
       return NextResponse.json(
-        { error: "Assinatura inválida ou ausente." },
-        { status: 401 }
+        { error: "Segredo HMAC não configurado no servidor." },
+        { status: 500 }
       );
     }
 
-    let body: Record<string, unknown>;
+    let body: unknown;
     try {
-      const parsed = JSON.parse(rawBody);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return NextResponse.json(
-          { error: "Corpo JSON inválido." },
-          { status: 400 }
-        );
-      }
-      body = parsed as Record<string, unknown>;
+      body = await req.json();
     } catch {
       return NextResponse.json(
-        { error: "JSON malformado." },
+        { error: "Corpo JSON inválido." },
         { status: 400 }
       );
     }
 
-    const unknownKeys = Object.keys(body).filter(
-      (key) => !ALLOWED_LEAD_FIELDS.has(key)
-    );
-    if (unknownKeys.length > 0) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
       return NextResponse.json(
-        {
-          error: `Campo(s) não permitido(s) ou inexistente(s): ${unknownKeys.join(", ")}`,
-        },
+        { error: "Dados inválidos." },
         { status: 400 }
       );
     }
 
-    const rawCompanyName =
-      typeof body.company_name === "string"
-        ? body.company_name.trim()
-        : typeof body.nome === "string"
-          ? body.nome.trim()
-          : "";
-    const email = typeof body.email === "string" ? body.email.trim() : "";
-    const decisionMaker =
-      typeof body.decision_maker === "string" ? body.decision_maker.trim() : "";
-    const website = typeof body.website === "string" ? body.website.trim() : "";
-    const status =
-      typeof body.status === "string" && body.status.trim()
-        ? body.status.trim()
-        : "pendente";
-    const origem =
-      typeof body.origem === "string" && body.origem.trim()
-        ? body.origem.trim()
-        : "secure-endpoint";
-    const notes =
-      typeof body.notes === "string" && body.notes.trim()
-        ? body.notes.trim()
-        : `origem:${origem}`;
+    const input = body as Record<string, unknown>;
+    const companyName =
+      readOptionalText(input.company_name) ||
+      readOptionalText(input.company) ||
+      "";
+    const email = readOptionalText(input.email) || "";
 
-    if (!rawCompanyName || !email) {
+    if (!companyName || !email) {
       return NextResponse.json(
-        { error: "Campos 'company_name' (ou 'nome') e 'email' são obrigatórios." },
+        { error: "Empresa e e-mail são obrigatórios." },
         { status: 400 }
       );
     }
 
-    const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const supabaseKey =
-      process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+    const requestedStatus = (
+      readOptionalText(input.status) || "pending"
+    ).toLowerCase();
+    const status = ALLOWED_LEAD_STATUSES.has(requestedStatus)
+      ? requestedStatus
+      : "pending";
 
-    if (!supabaseUrl || !supabaseKey) {
-      return NextResponse.json(
-        { error: "Configuração do Supabase ausente no servidor." },
-        { status: 500 }
-      );
-    }
-
-    const supabase = createClient(supabaseUrl, supabaseKey, {
-      auth: { persistSession: false },
-    });
-
-    const payload: Record<string, string> = {
-      company_name: rawCompanyName,
+    const outboundPayload: Record<string, string> = {
+      company_name: companyName,
       email,
       status,
-      notes,
+      origem: readOptionalText(input.origem) || "enzo-ui",
     };
-    if (decisionMaker) payload.decision_maker = decisionMaker;
-    if (website) payload.website = website;
 
-    const { data, error } = await supabase
-      .from("leads")
-      .insert(payload)
-      .select("id, created_at, company_name, decision_maker, email, website, status, notes")
-      .single();
-
-    if (error) {
-      return NextResponse.json(
-        { error: error.message },
-        { status: 500 }
-      );
+    const decisionMaker = readOptionalText(input.decision_maker);
+    if (decisionMaker) {
+      outboundPayload.decision_maker = decisionMaker;
     }
 
-    return NextResponse.json({ ok: true, lead: data }, { status: 201 });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "Erro interno no servidor.";
-    return NextResponse.json({ error: message }, { status: 500 });
+    const website = readOptionalText(input.website);
+    if (website) {
+      outboundPayload.website = website;
+    }
+
+    const notes = readOptionalText(input.notes);
+    if (notes) {
+      outboundPayload.notes = notes;
+    }
+
+    const serializedBody = JSON.stringify(outboundPayload);
+    const hmacHex = signPayload(serializedBody, secret);
+
+    const baseOrigin =
+      req.nextUrl.origin || "https://rd-core-digital.vercel.app";
+    const endpointUrl = new URL("/api/secure-endpoint", baseOrigin).toString();
+
+    const response = await fetch(endpointUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-signature-256": `sha256=${hmacHex}`,
+      },
+      body: serializedBody,
+      cache: "no-store",
+    });
+
+    const rawText = await response.text();
+    let parsedBody: unknown = rawText;
+    try {
+      parsedBody = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      parsedBody = { raw: rawText };
+    }
+
+    return NextResponse.json(
+      {
+        ok: response.ok,
+        status: response.status,
+        data: parsedBody,
+      },
+      { status: response.ok ? 200 : response.status }
+    );
+  } catch (error) {
+    console.error("[proxy-enzo] Falha no encaminhamento:", error);
+    return NextResponse.json(
+      { error: "Erro interno no proxy do Enzo." },
+      { status: 500 }
+    );
   }
 }
