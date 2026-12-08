@@ -33,11 +33,20 @@ function readOptionalText(value: unknown): string | undefined {
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
 function signPayload(rawBody: string, secret: string): string {
   return crypto
     .createHmac("sha256", secret)
     .update(rawBody, "utf8")
     .digest("hex");
+}
+
+function resolveTargetEndpoint(req: NextRequest): string {
+  const origin = req.nextUrl.origin || "https://rd-core-digital.vercel.app";
+  return new URL("/api/secure-endpoint", origin).toString();
 }
 
 export async function POST(req: NextRequest) {
@@ -81,17 +90,26 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const requestedStatus = (
-      readOptionalText(input.status) || "pending"
-    ).toLowerCase();
-    const status = ALLOWED_LEAD_STATUSES.has(requestedStatus)
-      ? requestedStatus
-      : "pending";
+    if (!isValidEmail(email)) {
+      return NextResponse.json(
+        { error: "Formato de e-mail inválido." },
+        { status: 400 }
+      );
+    }
+
+    const rawStatus = readOptionalText(input.status);
+    const normalizedStatus = (rawStatus || "pending").toLowerCase();
+    if (!ALLOWED_LEAD_STATUSES.has(normalizedStatus)) {
+      return NextResponse.json(
+        { error: "Estado de lead inválido." },
+        { status: 400 }
+      );
+    }
 
     const outboundPayload: Record<string, string> = {
       company_name: companyName,
       email,
-      status,
+      status: normalizedStatus,
       origem: readOptionalText(input.origem) || "enzo-ui",
     };
 
@@ -112,10 +130,7 @@ export async function POST(req: NextRequest) {
 
     const serializedBody = JSON.stringify(outboundPayload);
     const hmacHex = signPayload(serializedBody, secret);
-
-    const baseOrigin =
-      req.nextUrl.origin || "https://rd-core-digital.vercel.app";
-    const endpointUrl = new URL("/api/secure-endpoint", baseOrigin).toString();
+    const endpointUrl = resolveTargetEndpoint(req);
 
     const response = await fetch(endpointUrl, {
       method: "POST",
