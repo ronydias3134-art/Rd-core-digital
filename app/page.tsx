@@ -792,4 +792,179 @@ export default function EnzoPage() {
             <textarea
               rows={2}
               value={notes}
-              onChange={(e) => setNotes
+              onChange={(e) => setNotes(e.target.value)}
+              style={styles.input}
+            />
+          </div>
+
+          <div style={styles.messagePreviewBox}>
+            <div style={styles.messageHeader}>
+              <h2 style={styles.messageTitle}>
+                Mensagem que vai ser enviada ao destinatário
+              </h2>
+              <span style={styles.statusPill}>Editável</span>
+            </div>
+
+            <div style={styles.fieldGroup}>
+              <label style={styles.label}>Assunto *</label>
+              <input
+                type="text"
+                value={emailSubject}
+                onChange={(e) => setEmailSubject(e.target.value)}
+                style={styles.input}
+              />
+            </div>
+
+            <div style={styles.fieldGroup}>
+              <label style={styles.label}>Corpo da mensagem *</label>
+              <textarea
+                rows={8}
+                value={emailBody}
+                onChange={(e) => setEmailBody(e.target.value)}
+                style={styles.input}
+              />
+            </div>
+          </div>
+
+          <div style={styles.confirmBox}>
+            <span style={styles.label}>
+              Enviar esta mensagem agora ao destinatário e avançar?
+            </span>
+            <div style={styles.confirmGrid}>
+              <button
+                type="button"
+                disabled={deciding}
+                onClick={() => handleQueueDecision(true)}
+                style={{
+                  ...styles.choiceBtn,
+                  ...styles.choiceYes,
+                  ...(deciding ? styles.buttonDisabled : {}),
+                }}
+              >
+                {deciding ? "A enviar agora..." : "Sim · Enviar já"}
+              </button>
+              <button
+                type="button"
+                disabled={deciding}
+                onClick={() => handleQueueDecision(false)}
+                style={{
+                  ...styles.choiceBtn,
+                  ...styles.choiceNo,
+                  ...(deciding ? styles.buttonDisabled : {}),
+                }}
+              >
+                {deciding ? "A processar..." : "Não"}
+              </button>
+            </div>
+          </div>
+
+          <div aria-live="polite">
+            {feedbackError ? (
+              <div style={styles.errorBox}>
+                <span>{feedbackError}</span>
+              </div>
+            ) : null}
+
+            {feedbackInfo ? (
+              <div style={styles.infoBox}>
+                <span>{feedbackInfo}</span>
+              </div>
+            ) : null}
+
+            {feedbackSuccess ? (
+              <div style={styles.successBox}>
+                <span>{feedbackSuccess}</span>
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        <section style={styles.card} aria-live="polite">
+          <div style={styles.leadHeader}>
+            <h2 style={styles.sectionTitle}>
+              Contacto Direto · Enzo ao Segundo
+            </h2>
+            <span style={styles.statusPill}>1s live</span>
+          </div>
+          <p style={styles.liveMeta}>
+            Última verificação ao segundo: {enzoState.lastUpdatedAt}
+          </p>
+
+          <div style={styles.liveRow}>
+            <span style={styles.liveLabel}>O que está a fazer agora</span>
+            <p style={styles.liveValue}>{enzoState.currentTask}</p>
+          </div>
+
+          <div style={styles.liveRow}>
+            <span style={styles.liveLabel}>O que vai fazer a seguir</span>
+            <p style={styles.liveValue}>{enzoState.nextTask}</p>
+          </div>
+
+          {enzoState.lastReply ? (
+            <div style={styles.liveRow}>
+              <span style={styles.liveLabel}>Última resposta do Enzo</span>
+              <p style={styles.liveValue}>{enzoState.lastReply}</p>
+            </div>
+          ) : null}
+
+          {enzoState.lastError ? (
+            <div style={styles.errorBox}>
+              <strong>Alerta de falha:</strong> {enzoState.lastError}
+            </div>
+          ) : null}
+
+          <form onSubmit={handleEnzoCommand} style={styles.fieldGroup}>
+            <label style={styles.label}>Falar diretamente com o Enzo</label>
+            <input
+              type="text"
+              value={enzoCommand}
+              onChange={(e) => setEnzoCommand(e.target.value)}
+              placeholder="Escreve uma ordem ou pergunta para o Enzo..."
+              style={styles.input}
+            />
+            <button
+              type="submit"
+              disabled={sendingCommand}
+              style={{
+                ...styles.button,
+                ...(sendingCommand ? styles.buttonDisabled : {}),
+              }}
+            >
+              <span>
+                {sendingCommand ? "A enviar ao Enzo..." : "Enviar ao Enzo"}
+              </span>
+            </button>
+          </form>
+        </section>
+
+        {savedLeads.length > 0 ? (
+          <section>
+            <h2 style={styles.sectionTitle}>
+              Mensagens enviadas nesta sessão
+            </h2>
+            <div style={{ marginTop: "10px" }}>
+              {savedLeads.map((item, idx) => (
+                <div
+                  key={item.id || `${item.email}-${idx}`}
+                  style={styles.leadCard}
+                >
+                  <div style={styles.leadHeader}>
+                    <span style={styles.leadCompany}>{item.company_name}</span>
+                    <span style={styles.sentPill}>enviado agora</span>
+                  </div>
+                  <p style={styles.leadEmail}>Para: {item.email}</p>
+                  {item.emailSubject ? (
+                    <p style={styles.leadEmail}>Assunto: {item.emailSubject}</p>
+                  ) : null}
+                  {item.emailBody ? (
+                    <p style={styles.leadNotes}>{item.emailBody}</p>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          </section>
+        ) : null}
+      </div>
+    </main>
+  );
+}
