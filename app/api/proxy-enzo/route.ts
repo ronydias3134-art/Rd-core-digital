@@ -1,3 +1,4 @@
+
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -44,9 +45,11 @@ function signPayload(rawBody: string, secret: string): string {
     .digest("hex");
 }
 
-function resolveTargetEndpoint(req: NextRequest): string {
-  const origin = req.nextUrl.origin || "https://rd-core-digital.vercel.app";
-  return new URL("/api/secure-endpoint", origin).toString();
+function resolveTargetEndpoint(): string {
+  const baseUrl =
+    process.env.SECURE_ENDPOINT_BASE_URL?.trim().replace(/\/+$/, "") ||
+    "https://rd-core-digital.vercel.app";
+  return `${baseUrl}/api/secure-endpoint`;
 }
 
 export async function POST(req: NextRequest) {
@@ -106,12 +109,22 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const outboundPayload: Record<string, string> = {
+    const outboundPayload: Record<string, unknown> = {
       company_name: companyName,
       email,
       status: normalizedStatus,
       origem: readOptionalText(input.origem) || "enzo-ui",
     };
+
+    if ("decision" in input) {
+      outboundPayload.decision = input.decision;
+    }
+    if ("approved" in input) {
+      outboundPayload.approved = input.approved;
+    }
+    if ("confirm" in input) {
+      outboundPayload.confirm = input.confirm;
+    }
 
     const decisionMaker = readOptionalText(input.decision_maker);
     if (decisionMaker) {
@@ -130,7 +143,7 @@ export async function POST(req: NextRequest) {
 
     const serializedBody = JSON.stringify(outboundPayload);
     const hmacHex = signPayload(serializedBody, secret);
-    const endpointUrl = resolveTargetEndpoint(req);
+    const endpointUrl = resolveTargetEndpoint();
 
     const response = await fetch(endpointUrl, {
       method: "POST",
