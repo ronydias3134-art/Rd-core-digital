@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 
 type LeadStatus = "pending" | "contacted" | "qualified";
+type ConfirmationChoice = "yes" | "no" | null;
 
 interface LeadRecord {
   id?: string;
@@ -86,6 +87,40 @@ const styles: Record<string, React.CSSProperties> = {
     color: "#ffffff",
     outline: "none",
   },
+  confirmBox: {
+    backgroundColor: "#0a0a0a",
+    border: "1px solid #262626",
+    borderRadius: "8px",
+    padding: "12px",
+    display: "flex",
+    flexDirection: "column",
+    gap: "10px",
+  },
+  confirmGrid: {
+    display: "grid",
+    gridTemplateColumns: "1fr 1fr",
+    gap: "10px",
+  },
+  choiceBtn: {
+    padding: "10px 12px",
+    borderRadius: "8px",
+    fontSize: "14px",
+    fontWeight: 600,
+    border: "1px solid #404040",
+    backgroundColor: "#171717",
+    color: "#e5e5e5",
+    cursor: "pointer",
+  },
+  choiceYesActive: {
+    border: "1px solid #10b981",
+    backgroundColor: "#065f46",
+    color: "#ffffff",
+  },
+  choiceNoActive: {
+    border: "1px solid #f43f5e",
+    backgroundColor: "#881337",
+    color: "#ffffff",
+  },
   errorBox: {
     backgroundColor: "rgba(127, 29, 29, 0.45)",
     border: "1px solid #991b1b",
@@ -93,6 +128,14 @@ const styles: Record<string, React.CSSProperties> = {
     padding: "12px",
     fontSize: "14px",
     color: "#fecaca",
+  },
+  infoBox: {
+    backgroundColor: "rgba(120, 53, 15, 0.45)",
+    border: "1px solid #b45309",
+    borderRadius: "8px",
+    padding: "12px",
+    fontSize: "14px",
+    color: "#fde68a",
   },
   successBox: {
     backgroundColor: "rgba(6, 78, 59, 0.45)",
@@ -170,15 +213,18 @@ export default function EnzoPage() {
   const [website, setWebsite] = useState("");
   const [status, setStatus] = useState<LeadStatus>("pending");
   const [notes, setNotes] = useState("");
+  const [confirmation, setConfirmation] = useState<ConfirmationChoice>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [feedbackInfo, setFeedbackInfo] = useState<string | null>(null);
   const [feedbackSuccess, setFeedbackSuccess] = useState<string | null>(null);
   const [savedLeads, setSavedLeads] = useState<LeadRecord[]>([]);
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setFeedbackError(null);
+    setFeedbackInfo(null);
     setFeedbackSuccess(null);
 
     const cleanCompany = companyName.trim();
@@ -189,13 +235,22 @@ export default function EnzoPage() {
       return;
     }
 
+    if (confirmation === null) {
+      setFeedbackError("Seleciona Sim ou Não antes de guardar o lead.");
+      return;
+    }
+
+    const isApproved = confirmation === "yes";
+
     setSubmitting(true);
     try {
-      const payload: Record<string, string> = {
+      const payload: Record<string, string | boolean> = {
         company_name: cleanCompany,
         email: cleanEmail,
         status,
         origem: "enzo-ui",
+        decision: isApproved ? "Sim" : "Não",
+        approved: isApproved,
       };
 
       if (decisionMaker.trim()) payload.decision_maker = decisionMaker.trim();
@@ -221,6 +276,14 @@ export default function EnzoPage() {
         return;
       }
 
+      if (!isApproved) {
+        setFeedbackInfo(
+          `Lead "${cleanCompany}" não gravado (confirmado como Não).`
+        );
+        setConfirmation(null);
+        return;
+      }
+
       const createdLead: LeadRecord = data.lead || {
         company_name: cleanCompany,
         decision_maker: decisionMaker.trim() || null,
@@ -241,6 +304,7 @@ export default function EnzoPage() {
       setWebsite("");
       setNotes("");
       setStatus("pending");
+      setConfirmation(null);
     } catch (err) {
       setFeedbackError(
         err instanceof Error ? err.message : "Erro de rede ao enviar."
@@ -332,10 +396,42 @@ export default function EnzoPage() {
             />
           </div>
 
+          <div style={styles.confirmBox}>
+            <span style={styles.label}>Confirmar gravação deste lead? *</span>
+            <div style={styles.confirmGrid}>
+              <button
+                type="button"
+                onClick={() => setConfirmation("yes")}
+                style={{
+                  ...styles.choiceBtn,
+                  ...(confirmation === "yes" ? styles.choiceYesActive : {}),
+                }}
+              >
+                Sim
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmation("no")}
+                style={{
+                  ...styles.choiceBtn,
+                  ...(confirmation === "no" ? styles.choiceNoActive : {}),
+                }}
+              >
+                Não
+              </button>
+            </div>
+          </div>
+
           <div aria-live="polite">
             {feedbackError ? (
               <div style={styles.errorBox}>
                 <span>{feedbackError}</span>
+              </div>
+            ) : null}
+
+            {feedbackInfo ? (
+              <div style={styles.infoBox}>
+                <span>{feedbackInfo}</span>
               </div>
             ) : null}
 
