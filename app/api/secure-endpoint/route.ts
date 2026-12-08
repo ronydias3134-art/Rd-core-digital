@@ -77,6 +77,50 @@ function verifyHmacSignature(
   return crypto.timingSafeEqual(a, b);
 }
 
+function isApprovedDecision(input: Record<string, unknown>): boolean {
+  const decision = readOptionalText(input.decision)?.toLowerCase();
+  const confirmText = readOptionalText(input.confirm)?.toLowerCase();
+
+  if (
+    input.approved === false ||
+    input.confirm === false ||
+    decision === "nao" ||
+    decision === "não" ||
+    decision === "no" ||
+    decision === "reject" ||
+    confirmText === "nao" ||
+    confirmText === "não" ||
+    confirmText === "no"
+  ) {
+    return false;
+  }
+
+  return (
+    input.approved === true ||
+    input.confirm === true ||
+    decision === "sim" ||
+    decision === "yes" ||
+    decision === "approve" ||
+    confirmText === "sim" ||
+    confirmText === "yes"
+  );
+}
+
+function buildNotesValue(input: Record<string, unknown>): string {
+  const origem = readOptionalText(input.origem) || "enzo-ui";
+  const extraNotes = readOptionalText(input.notes);
+
+  if (!extraNotes) {
+    return `origem:${origem}`;
+  }
+
+  if (extraNotes.toLowerCase().includes("origem:")) {
+    return extraNotes;
+  }
+
+  return `origem:${origem} | ${extraNotes}`;
+}
+
 export async function POST(req: NextRequest) {
   try {
     const secret = resolveHmacSecret();
@@ -116,22 +160,13 @@ export async function POST(req: NextRequest) {
 
     const input = body as Record<string, unknown>;
 
-    // Regra de decisão manual (Sim / Não): se explicitamente rejeitado, não grava no Supabase
-    const explicitDecision = readOptionalText(input.decision)?.toLowerCase();
-    const explicitApproved = input.approved;
-    if (
-      explicitApproved === false ||
-      explicitDecision === "nao" ||
-      explicitDecision === "não" ||
-      explicitDecision === "no" ||
-      explicitDecision === "reject"
-    ) {
+    if (!isApprovedDecision(input)) {
       return NextResponse.json(
         {
           ok: true,
           saved: false,
           decision: "rejected",
-          message: "Registo descartado por decisão Não; nada foi gravado.",
+          message: "Gravação ignorada: decisão Não ou sem confirmação Sim.",
         },
         { status: 200 }
       );
@@ -178,7 +213,7 @@ export async function POST(req: NextRequest) {
       company_name: companyName,
       email,
       status,
-      origem: readOptionalText(input.origem) || "enzo-ui",
+      notes: buildNotesValue(input),
     };
 
     const decisionMaker = readOptionalText(input.decision_maker);
@@ -189,11 +224,6 @@ export async function POST(req: NextRequest) {
     const website = readOptionalText(input.website);
     if (website) {
       leadRecord.website = website;
-    }
-
-    const notes = readOptionalText(input.notes);
-    if (notes) {
-      leadRecord.notes = notes;
     }
 
     const dbResponse = await fetch(`${supabaseCfg.url}/rest/v1/leads`, {
