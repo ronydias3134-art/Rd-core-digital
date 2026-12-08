@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 
 type LeadStatus = "pending" | "contacted" | "qualified";
 type ConfirmationChoice = "yes" | "no" | null;
@@ -14,6 +14,14 @@ interface LeadRecord {
   website?: string | null;
   status: LeadStatus | string;
   notes?: string | null;
+}
+
+interface EnzoLiveState {
+  currentTask: string;
+  nextTask: string;
+  lastError: string | null;
+  lastUpdatedAt: string;
+  lastReply?: string | null;
 }
 
 const styles: Record<string, React.CSSProperties> = {
@@ -204,6 +212,33 @@ const styles: Record<string, React.CSSProperties> = {
     color: "#737373",
     margin: 0,
   },
+  liveMeta: {
+    fontSize: "12px",
+    color: "#10b981",
+    margin: 0,
+    fontWeight: 600,
+  },
+  liveRow: {
+    backgroundColor: "#0a0a0a",
+    border: "1px solid #262626",
+    borderRadius: "8px",
+    padding: "10px 12px",
+    display: "flex",
+    flexDirection: "column",
+    gap: "4px",
+  },
+  liveLabel: {
+    fontSize: "12px",
+    textTransform: "uppercase",
+    letterSpacing: "0.06em",
+    color: "#a3a3a3",
+    fontWeight: 600,
+  },
+  liveValue: {
+    fontSize: "14px",
+    color: "#ffffff",
+    margin: 0,
+  },
 };
 
 export default function EnzoPage() {
@@ -220,6 +255,166 @@ export default function EnzoPage() {
   const [feedbackInfo, setFeedbackInfo] = useState<string | null>(null);
   const [feedbackSuccess, setFeedbackSuccess] = useState<string | null>(null);
   const [savedLeads, setSavedLeads] = useState<LeadRecord[]>([]);
+
+  const [enzoCommand, setEnzoCommand] = useState("");
+  const [sendingCommand, setSendingCommand] = useState(false);
+  const [enzoState, setEnzoState] = useState<EnzoLiveState>({
+    currentTask: "Em espera de instrução ou registo de lead",
+    nextTask: "Aguardar próximo comando direto ou envio de lead",
+    lastError: null,
+    lastUpdatedAt: new Date().toLocaleTimeString("pt-PT"),
+    lastReply: null,
+  });
+
+  useEffect(() => {
+    let active = true;
+
+    async function pollEnzo() {
+      const nowTime = new Date().toLocaleTimeString("pt-PT");
+      try {
+        const res = await fetch("/api/proxy-enzo?stream=1", {
+          method: "GET",
+          cache: "no-store",
+        });
+        if (!active) return;
+
+        if (!res.ok) {
+          setEnzoState((prev) => ({
+            ...prev,
+            lastError: `Falha no canal ao vivo do Enzo (HTTP ${res.status})`,
+            lastUpdatedAt: nowTime,
+          }));
+          return;
+        }
+
+        const raw = await res.text();
+        if (!raw) {
+          setEnzoState((prev) => ({ ...prev, lastUpdatedAt: nowTime }));
+          return;
+        }
+
+        try {
+          const parsed = JSON.parse(raw) as {
+            currentTask?: string;
+            current_task?: string;
+            nextTask?: string;
+            next_task?: string;
+            lastError?: string | null;
+            last_error?: string | null;
+            reply?: string | null;
+          };
+
+          setEnzoState((prev) => ({
+            currentTask:
+              parsed.currentTask || parsed.current_task || prev.currentTask,
+            nextTask: parsed.nextTask || parsed.next_task || prev.nextTask,
+            lastError:
+              parsed.lastError !== undefined
+                ? parsed.lastError
+                : parsed.last_error !== undefined
+                ? parsed.last_error
+                : null,
+            lastReply: parsed.reply ?? prev.lastReply,
+            lastUpdatedAt: nowTime,
+          }));
+        } catch {
+          setEnzoState((prev) => ({ ...prev, lastUpdatedAt: nowTime }));
+        }
+      } catch (err) {
+        if (!active) return;
+        setEnzoState((prev) => ({
+          ...prev,
+          lastError:
+            err instanceof Error
+              ? err.message
+              : "Sem ligação ao canal do Enzo.",
+          lastUpdatedAt: nowTime,
+        }));
+      }
+    }
+
+    pollEnzo();
+    const timer = setInterval(pollEnzo, 1000);
+
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  async function handleEnzoCommand(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const text = enzoCommand.trim();
+    if (!text) return;
+
+    const nowTime = new Date().toLocaleTimeString("pt-PT");
+    setSendingCommand(true);
+    setEnzoState((prev) => ({
+      ...prev,
+      currentTask: `A processar comando direto: "${text}"`,
+      nextTask: "Validar resposta do Enzo e atualizar estado",
+      lastError: null,
+      lastUpdatedAt: nowTime,
+    }));
+
+    try {
+      const res = await fetch("/api/proxy-enzo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "command",
+          command: text,
+          origem: "enzo-live-console",
+        }),
+      });
+
+      const raw = await res.text();
+      let data: {
+        error?: string;
+        reply?: string;
+        currentTask?: string;
+        nextTask?: string;
+      } = {};
+      try {
+        data = raw ? JSON.parse(raw) : {};
+      } catch {
+        data = { error: raw || "Resposta inválida do servidor." };
+      }
+
+      const doneTime = new Date().toLocaleTimeString("pt-PT");
+      if (!res.ok || data.error) {
+        const msg = data.error || `Erro ao enviar comando (HTTP ${res.status})`;
+        setEnzoState((prev) => ({
+          ...prev,
+          currentTask: "Falha na execução do comando",
+          lastError: msg,
+          lastUpdatedAt: doneTime,
+        }));
+        return;
+      }
+
+      setEnzoState((prev) => ({
+        ...prev,
+        currentTask:
+          data.currentTask || `Comando recebido pelo Enzo: "${text}"`,
+        nextTask: data.nextTask || "A aguardar próxima instrução ou lead",
+        lastReply: data.reply || "Comando registado pelo Enzo.",
+        lastError: null,
+        lastUpdatedAt: doneTime,
+      }));
+      setEnzoCommand("");
+    } catch (err) {
+      setEnzoState((prev) => ({
+        ...prev,
+        currentTask: "Falha de rede no contacto direto com o Enzo",
+        lastError:
+          err instanceof Error ? err.message : "Erro de rede ao falar com o Enzo.",
+        lastUpdatedAt: new Date().toLocaleTimeString("pt-PT"),
+      }));
+    } finally {
+      setSendingCommand(false);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -243,6 +438,16 @@ export default function EnzoPage() {
     const isApproved = confirmation === "yes";
 
     setSubmitting(true);
+    setEnzoState((prev) => ({
+      ...prev,
+      currentTask: `A enviar lead "${cleanCompany}" para /api/proxy-enzo`,
+      nextTask: isApproved
+        ? "Gravar registo e confirmar estado na base de dados"
+        : "Registar decisão Não sem gravar lead",
+      lastError: null,
+      lastUpdatedAt: new Date().toLocaleTimeString("pt-PT"),
+    }));
+
     try {
       const payload: Record<string, string | boolean> = {
         company_name: cleanCompany,
@@ -271,8 +476,17 @@ export default function EnzoPage() {
         data = { error: rawText || "Resposta inválida do servidor." };
       }
 
+      const nowTime = new Date().toLocaleTimeString("pt-PT");
+
       if (!res.ok || data.error) {
-        setFeedbackError(data.error || `Falha ao guardar (HTTP ${res.status}).`);
+        const errMsg = data.error || `Falha ao guardar (HTTP ${res.status}).`;
+        setFeedbackError(errMsg);
+        setEnzoState((prev) => ({
+          ...prev,
+          currentTask: `Falha no envio do lead "${cleanCompany}"`,
+          lastError: errMsg,
+          lastUpdatedAt: nowTime,
+        }));
         return;
       }
 
@@ -280,6 +494,13 @@ export default function EnzoPage() {
         setFeedbackInfo(
           `Lead "${cleanCompany}" não gravado (confirmado como Não).`
         );
+        setEnzoState((prev) => ({
+          ...prev,
+          currentTask: `Lead "${cleanCompany}" ignorado por confirmação Não`,
+          nextTask: "A aguardar próximo lead ou comando",
+          lastError: null,
+          lastUpdatedAt: nowTime,
+        }));
         setConfirmation(null);
         return;
       }
@@ -297,6 +518,13 @@ export default function EnzoPage() {
       setFeedbackSuccess(
         `Lead "${createdLead.company_name}" gravado com sucesso (${createdLead.status}).`
       );
+      setEnzoState((prev) => ({
+        ...prev,
+        currentTask: `Lead "${createdLead.company_name}" gravado (${createdLead.status})`,
+        nextTask: "Pronto para próximo lead ou instrução ao Enzo",
+        lastError: null,
+        lastUpdatedAt: nowTime,
+      }));
 
       setCompanyName("");
       setDecisionMaker("");
@@ -306,9 +534,15 @@ export default function EnzoPage() {
       setStatus("pending");
       setConfirmation(null);
     } catch (err) {
-      setFeedbackError(
-        err instanceof Error ? err.message : "Erro de rede ao enviar."
-      );
+      const errMsg =
+        err instanceof Error ? err.message : "Erro de rede ao enviar.";
+      setFeedbackError(errMsg);
+      setEnzoState((prev) => ({
+        ...prev,
+        currentTask: `Erro de rede ao enviar "${cleanCompany}"`,
+        lastError: errMsg,
+        lastUpdatedAt: new Date().toLocaleTimeString("pt-PT"),
+      }));
     } finally {
       setSubmitting(false);
     }
@@ -453,6 +687,62 @@ export default function EnzoPage() {
             <span>{submitting ? "A enviar..." : "Guardar Lead"}</span>
           </button>
         </form>
+
+        <section style={styles.card} aria-live="polite">
+          <div style={styles.leadHeader}>
+            <h2 style={styles.sectionTitle}>Contacto Direto · Enzo ao Segundo</h2>
+            <span style={styles.statusPill}>1s live</span>
+          </div>
+          <p style={styles.liveMeta}>
+            Última verificação ao segundo: {enzoState.lastUpdatedAt}
+          </p>
+
+          <div style={styles.liveRow}>
+            <span style={styles.liveLabel}>O que está a fazer agora</span>
+            <p style={styles.liveValue}>{enzoState.currentTask}</p>
+          </div>
+
+          <div style={styles.liveRow}>
+            <span style={styles.liveLabel}>O que vai fazer a seguir</span>
+            <p style={styles.liveValue}>{enzoState.nextTask}</p>
+          </div>
+
+          {enzoState.lastReply ? (
+            <div style={styles.liveRow}>
+              <span style={styles.liveLabel}>Última resposta do Enzo</span>
+              <p style={styles.liveValue}>{enzoState.lastReply}</p>
+            </div>
+          ) : null}
+
+          {enzoState.lastError ? (
+            <div style={styles.errorBox}>
+              <strong>Alerta de falha:</strong> {enzoState.lastError}
+            </div>
+          ) : null}
+
+          <form onSubmit={handleEnzoCommand} style={styles.fieldGroup}>
+            <label style={styles.label}>Falar diretamente com o Enzo</label>
+            <input
+              type="text"
+              value={enzoCommand}
+              onChange={(e) => setEnzoCommand(e.target.value)}
+              placeholder="Escreve uma ordem ou pergunta para o Enzo..."
+              style={styles.input}
+            />
+            <button
+              type="submit"
+              disabled={sendingCommand}
+              style={{
+                ...styles.button,
+                ...(sendingCommand ? styles.buttonDisabled : {}),
+              }}
+            >
+              <span>
+                {sendingCommand ? "A enviar ao Enzo..." : "Enviar ao Enzo"}
+              </span>
+            </button>
+          </form>
+        </section>
 
         {savedLeads.length > 0 ? (
           <section>
