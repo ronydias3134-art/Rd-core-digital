@@ -1,4 +1,4 @@
- "use client";
+"use client";
 
 import React, { useEffect, useRef, useState } from "react";
 
@@ -6,13 +6,14 @@ type LeadStatus = "pending" | "contacted" | "qualified" | "closed" | "rejected";
 
 interface LeadRecord {
   id?: string;
-  created_at?: string;
   company_name: string;
   decision_maker?: string | null;
   email: string;
   website?: string | null;
   status: LeadStatus | string;
   notes?: string | null;
+  emailSubject?: string;
+  emailBody?: string;
 }
 
 interface QueueItem {
@@ -23,9 +24,8 @@ interface QueueItem {
   website?: string | null;
   status?: LeadStatus | string | null;
   notes?: string | null;
-  objective?: string | null;
-  similarityScore?: number;
-  matchReason?: string;
+  emailSubject?: string;
+  emailBody?: string;
 }
 
 interface EnzoLiveState {
@@ -39,13 +39,28 @@ interface EnzoLiveState {
 
 const DEFAULT_QUEUE_ITEM: QueueItem = {
   id: "task-1",
-  company_name: "Nordic SaaS Growth Studio",
+  company_name: "Nordic OaaS Growth Studio",
   decision_maker: "Mikkel Lind",
-  email: "hello@nordicsaasgrowth.example",
-  website: "https://nordicsaasgrowth.example",
+  email: "hello@nordicoaasgrowth.example",
+  website: "https://nordicoaasgrowth.example",
   status: "pending",
   notes:
-    "Mercado externo — estúdio SaaS e produtos digitais com automação de funil e workflows.",
+    "Mercado externo — operação OaaS e produtos digitais com automação de funil e workflows.",
+  emailSubject:
+    "Operational automation & workflow scaling for Nordic OaaS Growth Studio",
+  emailBody: [
+    "Hi Mikkel,",
+    "",
+    "I reviewed Nordic OaaS Growth Studio's digital operations and noticed strong alignment with our Operational-as-a-Service (OaaS) workflow automation systems.",
+    "",
+    "We build and run automated acquisition, lead-routing, and operational pipelines that cut manual overhead and accelerate recurring revenue without adding headcount.",
+    "",
+    "Would you be open to a brief 10-minute look at a tailored workflow map for Nordic OaaS Growth Studio this week?",
+    "",
+    "Best regards,",
+    "Ronny Dias",
+    "Comando RD · OaaS Operations",
+  ].join("\n"),
 };
 
 function normalizeStatus(value: unknown): LeadStatus {
@@ -94,13 +109,14 @@ function normalizeQueueItem(
       typeof base.notes === "string"
         ? base.notes
         : DEFAULT_QUEUE_ITEM.notes || "",
-    objective: typeof base.objective === "string" ? base.objective : "",
-    similarityScore:
-      typeof base.similarityScore === "number"
-        ? base.similarityScore
-        : undefined,
-    matchReason:
-      typeof base.matchReason === "string" ? base.matchReason : undefined,
+    emailSubject:
+      typeof base.emailSubject === "string" && base.emailSubject.trim().length > 0
+        ? base.emailSubject
+        : DEFAULT_QUEUE_ITEM.emailSubject || "",
+    emailBody:
+      typeof base.emailBody === "string" && base.emailBody.trim().length > 0
+        ? base.emailBody
+        : DEFAULT_QUEUE_ITEM.emailBody || "",
   };
 }
 
@@ -174,6 +190,29 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: "15px",
     color: "#ffffff",
     outline: "none",
+  },
+  messagePreviewBox: {
+    backgroundColor: "#0f172a",
+    border: "1px solid #1e3a8a",
+    borderRadius: "10px",
+    padding: "14px",
+    display: "flex",
+    flexDirection: "column",
+    gap: "10px",
+  },
+  messageHeader: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: "8px",
+  },
+  messageTitle: {
+    fontSize: "13px",
+    textTransform: "uppercase",
+    letterSpacing: "0.06em",
+    color: "#93c5fd",
+    fontWeight: 700,
+    margin: 0,
   },
   confirmBox: {
     backgroundColor: "#0a0a0a",
@@ -282,6 +321,14 @@ const styles: Record<string, React.CSSProperties> = {
     backgroundColor: "#262626",
     color: "#d4d4d4",
   },
+  sentPill: {
+    fontSize: "12px",
+    padding: "3px 8px",
+    borderRadius: "6px",
+    backgroundColor: "#065f46",
+    color: "#a7f3d0",
+    fontWeight: 600,
+  },
   leadEmail: {
     fontSize: "14px",
     color: "#a3a3a3",
@@ -289,8 +336,9 @@ const styles: Record<string, React.CSSProperties> = {
   },
   leadNotes: {
     fontSize: "13px",
-    color: "#737373",
+    color: "#d4d4d4",
     margin: 0,
+    whiteSpace: "pre-wrap",
   },
   liveMeta: {
     fontSize: "12px",
@@ -337,6 +385,12 @@ export default function EnzoPage() {
   );
   const [status, setStatus] = useState<LeadStatus>("pending");
   const [notes, setNotes] = useState<string>(DEFAULT_QUEUE_ITEM.notes || "");
+  const [emailSubject, setEmailSubject] = useState<string>(
+    DEFAULT_QUEUE_ITEM.emailSubject || ""
+  );
+  const [emailBody, setEmailBody] = useState<string>(
+    DEFAULT_QUEUE_ITEM.emailBody || ""
+  );
 
   const [deciding, setDeciding] = useState(false);
   const decidingRef = useRef(false);
@@ -350,7 +404,7 @@ export default function EnzoPage() {
   const [enzoCommand, setEnzoCommand] = useState("");
   const [sendingCommand, setSendingCommand] = useState(false);
   const [enzoState, setEnzoState] = useState<EnzoLiveState>({
-    currentTask: `Enzo selecionou a melhor empresa para ti (Sim/Não): ${DEFAULT_QUEUE_ITEM.company_name}`,
+    currentTask: `Enzo preparou empresa e mensagem (Sim/Não): ${DEFAULT_QUEUE_ITEM.company_name}`,
     nextTask: "Após Sim/Não, apresentar próxima empresa selecionada",
     lastError: null,
     lastUpdatedAt: new Date().toLocaleTimeString("pt-PT"),
@@ -363,7 +417,7 @@ export default function EnzoPage() {
     force = false
   ) {
     const item = normalizeQueueItem(rawItem);
-    const sig = `${item.id}|${item.company_name}|${item.email}|${item.decision_maker || ""}|${item.website || ""}|${item.status || "pending"}|${item.notes || ""}`;
+    const sig = `${item.id}|${item.company_name}|${item.email}|${item.emailSubject || ""}|${item.emailBody || ""}`;
     if (!force && lastSignatureRef.current === sig) {
       return;
     }
@@ -375,6 +429,8 @@ export default function EnzoPage() {
     setWebsite(item.website || "");
     setStatus(normalizeStatus(item.status));
     setNotes(item.notes || "");
+    setEmailSubject(item.emailSubject || "");
+    setEmailBody(item.emailBody || "");
   }
 
   useEffect(() => {
@@ -540,6 +596,8 @@ export default function EnzoPage() {
 
     const cleanCompany = companyName.trim() || DEFAULT_QUEUE_ITEM.company_name;
     const cleanEmail = email.trim() || DEFAULT_QUEUE_ITEM.email;
+    const cleanSubject = emailSubject.trim();
+    const cleanBody = emailBody.trim();
 
     const startTime = new Date().toLocaleTimeString("pt-PT");
     decidingRef.current = true;
@@ -547,9 +605,9 @@ export default function EnzoPage() {
     setEnzoState((prev) => ({
       ...prev,
       currentTask: approved
-        ? `A aprovar "Sim" e gravar "${cleanCompany}"`
-        : `A marcar "Não" e chamar próxima empresa selecionada`,
-      nextTask: "Carregar imediatamente a próxima empresa selecionada",
+        ? `A enviar mensagem agora para "${cleanEmail}" (${cleanCompany})`
+        : `A marcar "Não" e chamar próxima empresa`,
+      nextTask: "Carregar imediatamente a próxima empresa e mensagem",
       lastError: null,
       lastUpdatedAt: startTime,
     }));
@@ -569,6 +627,8 @@ export default function EnzoPage() {
             website: website.trim(),
             status,
             notes: notes.trim(),
+            emailSubject: cleanSubject,
+            emailBody: cleanBody,
           },
         }),
       });
@@ -594,11 +654,11 @@ export default function EnzoPage() {
 
       if (!res.ok || data.error) {
         const errMsg =
-          data.error || `Falha ao processar decisão (HTTP ${res.status}).`;
+          data.error || `Falha ao enviar mensagem (HTTP ${res.status}).`;
         setFeedbackError(errMsg);
         setEnzoState((prev) => ({
           ...prev,
-          currentTask: "Falha ao processar decisão",
+          currentTask: "Envio bloqueado / falhou",
           lastError: errMsg,
           lastUpdatedAt: doneTime,
         }));
@@ -613,24 +673,28 @@ export default function EnzoPage() {
               decision_maker: data.savedItem.decision_maker ?? null,
               email: data.savedItem.email,
               website: data.savedItem.website ?? null,
-              status: normalizeStatus(data.savedItem.status),
+              status: "contacted",
               notes: data.savedItem.notes ?? null,
+              emailSubject: data.savedItem.emailSubject || cleanSubject,
+              emailBody: data.savedItem.emailBody || cleanBody,
             }
           : {
               company_name: cleanCompany,
               decision_maker: decisionMaker.trim() || null,
               email: cleanEmail,
               website: website.trim() || null,
-              status,
+              status: "contacted",
               notes: notes.trim() || null,
+              emailSubject: cleanSubject,
+              emailBody: cleanBody,
             };
         setSavedLeads((prev) => [recorded, ...prev]);
         setFeedbackSuccess(
-          `Aprovado (Sim): "${recorded.company_name}" gravado. Próxima empresa carregada.`
+          `Enviado imediatamente para ${recorded.email} (${recorded.company_name}). Próxima empresa carregada.`
         );
       } else {
         setFeedbackInfo(
-          "Marcado como Não. Enzo avançou logo para a próxima empresa selecionada."
+          "Marcado como Não. Enzo avançou logo para a próxima empresa sem enviar."
         );
       }
 
@@ -649,11 +713,11 @@ export default function EnzoPage() {
       }));
     } catch (err) {
       const errMsg =
-        err instanceof Error ? err.message : "Erro de rede ao enviar decisão.";
+        err instanceof Error ? err.message : "Erro de rede ao enviar mensagem.";
       setFeedbackError(errMsg);
       setEnzoState((prev) => ({
         ...prev,
-        currentTask: "Erro de rede ao processar Sim/Não",
+        currentTask: "Erro de rede no envio imediato",
         lastError: errMsg,
         lastUpdatedAt: new Date().toLocaleTimeString("pt-PT"),
       }));
@@ -670,8 +734,8 @@ export default function EnzoPage() {
           <p style={styles.badge}>Comando RD · Enzo</p>
           <h1 style={styles.title}>Seleção do Enzo · Sim / Não</h1>
           <p style={styles.subtitle}>
-            Enzo seleciona a empresa mais alinhada — clica em Sim ou Não para
-            avançar.
+            Revê os dados e a mensagem exata abaixo — ao clicar em Sim, sai
+            imediatamente para o destinatário.
           </p>
         </header>
 
@@ -689,18 +753,16 @@ export default function EnzoPage() {
               type="text"
               value={companyName}
               onChange={(e) => setCompanyName(e.target.value)}
-              placeholder="A carregar pelo Enzo..."
               style={styles.input}
             />
           </div>
 
           <div style={styles.fieldGroup}>
-            <label style={styles.label}>E-mail *</label>
+            <label style={styles.label}>E-mail do destinatário *</label>
             <input
               type="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="A carregar pelo Enzo..."
               style={styles.input}
             />
           </div>
@@ -711,7 +773,6 @@ export default function EnzoPage() {
               type="text"
               value={decisionMaker}
               onChange={(e) => setDecisionMaker(e.target.value)}
-              placeholder="A carregar pelo Enzo..."
               style={styles.input}
             />
           </div>
@@ -722,169 +783,13 @@ export default function EnzoPage() {
               type="text"
               value={website}
               onChange={(e) => setWebsite(e.target.value)}
-              placeholder="A carregar pelo Enzo..."
               style={styles.input}
             />
-          </div>
-
-          <div style={styles.fieldGroup}>
-            <label style={styles.label}>Estado</label>
-            <select
-              value={status}
-              onChange={(e) => setStatus(e.target.value as LeadStatus)}
-              style={styles.input}
-            >
-              <option value="pending">pending</option>
-              <option value="contacted">contacted</option>
-              <option value="qualified">qualified</option>
-              <option value="closed">closed</option>
-              <option value="rejected">rejected</option>
-            </select>
           </div>
 
           <div style={styles.fieldGroup}>
             <label style={styles.label}>Notas / Contexto</label>
             <textarea
-              rows={3}
+              rows={2}
               value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="A carregar pelo Enzo..."
-              style={styles.input}
-            />
-          </div>
-
-          <div style={styles.confirmBox}>
-            <span style={styles.label}>Aprovar e chamar próxima empresa?</span>
-            <div style={styles.confirmGrid}>
-              <button
-                type="button"
-                disabled={deciding}
-                onClick={() => handleQueueDecision(true)}
-                style={{
-                  ...styles.choiceBtn,
-                  ...styles.choiceYes,
-                  ...(deciding ? styles.buttonDisabled : {}),
-                }}
-              >
-                {deciding ? "A processar..." : "Sim"}
-              </button>
-              <button
-                type="button"
-                disabled={deciding}
-                onClick={() => handleQueueDecision(false)}
-                style={{
-                  ...styles.choiceBtn,
-                  ...styles.choiceNo,
-                  ...(deciding ? styles.buttonDisabled : {}),
-                }}
-              >
-                {deciding ? "A processar..." : "Não"}
-              </button>
-            </div>
-          </div>
-
-          <div aria-live="polite">
-            {feedbackError ? (
-              <div style={styles.errorBox}>
-                <span>{feedbackError}</span>
-              </div>
-            ) : null}
-
-            {feedbackInfo ? (
-              <div style={styles.infoBox}>
-                <span>{feedbackInfo}</span>
-              </div>
-            ) : null}
-
-            {feedbackSuccess ? (
-              <div style={styles.successBox}>
-                <span>{feedbackSuccess}</span>
-              </div>
-            ) : null}
-          </div>
-        </div>
-
-        <section style={styles.card} aria-live="polite">
-          <div style={styles.leadHeader}>
-            <h2 style={styles.sectionTitle}>
-              Contacto Direto · Enzo ao Segundo
-            </h2>
-            <span style={styles.statusPill}>1s live</span>
-          </div>
-          <p style={styles.liveMeta}>
-            Última verificação ao segundo: {enzoState.lastUpdatedAt}
-          </p>
-
-          <div style={styles.liveRow}>
-            <span style={styles.liveLabel}>O que está a fazer agora</span>
-            <p style={styles.liveValue}>{enzoState.currentTask}</p>
-          </div>
-
-          <div style={styles.liveRow}>
-            <span style={styles.liveLabel}>O que vai fazer a seguir</span>
-            <p style={styles.liveValue}>{enzoState.nextTask}</p>
-          </div>
-
-          {enzoState.lastReply ? (
-            <div style={styles.liveRow}>
-              <span style={styles.liveLabel}>Última resposta do Enzo</span>
-              <p style={styles.liveValue}>{enzoState.lastReply}</p>
-            </div>
-          ) : null}
-
-          {enzoState.lastError ? (
-            <div style={styles.errorBox}>
-              <strong>Alerta de falha:</strong> {enzoState.lastError}
-            </div>
-          ) : null}
-
-          <form onSubmit={handleEnzoCommand} style={styles.fieldGroup}>
-            <label style={styles.label}>Falar diretamente com o Enzo</label>
-            <input
-              type="text"
-              value={enzoCommand}
-              onChange={(e) => setEnzoCommand(e.target.value)}
-              placeholder="Escreve uma ordem ou pergunta para o Enzo..."
-              style={styles.input}
-            />
-            <button
-              type="submit"
-              disabled={sendingCommand}
-              style={{
-                ...styles.button,
-                ...(sendingCommand ? styles.buttonDisabled : {}),
-              }}
-            >
-              <span>
-                {sendingCommand ? "A enviar ao Enzo..." : "Enviar ao Enzo"}
-              </span>
-            </button>
-          </form>
-        </section>
-
-        {savedLeads.length > 0 ? (
-          <section>
-            <h2 style={styles.sectionTitle}>Aprovados (Sim) nesta sessão</h2>
-            <div style={{ marginTop: "10px" }}>
-              {savedLeads.map((item, idx) => (
-                <div
-                  key={item.id || `${item.email}-${idx}`}
-                  style={styles.leadCard}
-                >
-                  <div style={styles.leadHeader}>
-                    <span style={styles.leadCompany}>{item.company_name}</span>
-                    <span style={styles.statusPill}>{item.status}</span>
-                  </div>
-                  <p style={styles.leadEmail}>{item.email}</p>
-                  {item.notes ? (
-                    <p style={styles.leadNotes}>{item.notes}</p>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          </section>
-        ) : null}
-      </div>
-    </main>
-  );
-}
+              onChange={(e) => setNotes
