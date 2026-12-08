@@ -21,6 +21,8 @@ interface EnzoQueueItem {
   status: "pending" | "contacted" | "qualified" | "closed" | "rejected";
   notes: string;
   objective: string;
+  emailSubject: string;
+  emailBody: string;
   similarityScore?: number;
   matchReason?: string;
 }
@@ -36,13 +38,41 @@ interface EnzoLiveRuntime {
 
 interface DispatchResult {
   sent: boolean;
-  skippedNoTarget?: boolean;
+  provider?: "resend" | "webhook";
   status?: number;
   error?: string;
 }
 
-const CANDIDATE_COMPANIES: Array<
-  Omit<EnzoQueueItem, "similarityScore" | "matchReason">
+function buildDefaultOutreachMessage(params: {
+  company_name: string;
+  decision_maker: string;
+  notes: string;
+}): { subject: string; body: string } {
+  const firstName =
+    params.decision_maker.trim().split(/\s+/)[0] || "Team";
+  const subject = `Operational automation & workflow scaling for ${params.company_name}`;
+  const body = [
+    `Hi ${firstName},`,
+    ``,
+    `I reviewed ${params.company_name}'s digital operations and noticed strong alignment with our Operational-as-a-Service (OaaS) workflow automation systems.`,
+    ``,
+    `We build and run automated acquisition, lead-routing, and operational pipelines that cut manual overhead and accelerate recurring revenue without adding headcount.`,
+    ``,
+    `Would you be open to a brief 10-minute look at a tailored workflow map for ${params.company_name} this week?`,
+    ``,
+    `Best regards,`,
+    `Ronny Dias`,
+    `Comando RD · OaaS Operations`,
+  ].join("\n");
+
+  return { subject, body };
+}
+
+const RAW_CANDIDATES: Array<
+  Omit<
+    EnzoQueueItem,
+    "similarityScore" | "matchReason" | "emailSubject" | "emailBody"
+  >
 > = [
   {
     id: "task-1",
@@ -109,7 +139,10 @@ function isDomesticCaboVerde(text: string): boolean {
 }
 
 function scoreSimilarityToUs(
-  item: Omit<EnzoQueueItem, "similarityScore" | "matchReason">
+  item: Omit<
+    EnzoQueueItem,
+    "similarityScore" | "matchReason" | "emailSubject" | "emailBody"
+  >
 ): { score: number; reason: string } {
   const combined =
     `${item.company_name} ${item.notes} ${item.website} ${item.email}`.toLowerCase();
@@ -169,18 +202,22 @@ function scoreSimilarityToUs(
   };
 }
 
-function buildRankedQueue(
-  candidates: Array<Omit<EnzoQueueItem, "similarityScore" | "matchReason">>
-): EnzoQueueItem[] {
-  return candidates
-    .map((item) => {
-      const evaluated = scoreSimilarityToUs(item);
-      return {
-        ...item,
-        similarityScore: evaluated.score,
-        matchReason: evaluated.reason,
-      };
-    })
+function buildRankedQueue(): EnzoQueueItem[] {
+  return RAW_CANDIDATES.map((item) => {
+    const evaluated = scoreSimilarityToUs(item);
+    const drafted = buildDefaultOutreachMessage({
+      company_name: item.company_name,
+      decision_maker: item.decision_maker,
+      notes: item.notes,
+    });
+    return {
+      ...item,
+      emailSubject: drafted.subject,
+      emailBody: drafted.body,
+      similarityScore: evaluated.score,
+      matchReason: evaluated.reason,
+    };
+  })
     .filter((item) => (item.similarityScore ?? 0) >= 0)
     .sort((a, b) => (b.similarityScore ?? 0) - (a.similarityScore ?? 0));
 }
@@ -191,12 +228,12 @@ const globalForEnzoProxy = globalThis as typeof globalThis & {
 
 function getEnzoRuntime(): EnzoLiveRuntime {
   if (!globalForEnzoProxy.__enzoProxyRuntime) {
-    const ranked = buildRankedQueue(CANDIDATE_COMPANIES);
+    const ranked = buildRankedQueue();
     const bestFirst = ranked[0];
     const second = ranked[1];
 
     globalForEnzoProxy.__enzoProxyRuntime = {
-      currentTask: `Enzo selecionou a melhor empresa para ti (Sim/Não): ${bestFirst.company_name}`,
+      currentTask: `Enzo preparou empresa e mensagem (Sim/Não): ${bestFirst.company_name}`,
       nextTask: second
         ? `Após Sim/Não, apresentar próxima selecionada: ${second.company_name}`
         : "Pesquisar novo lote de empresas externas",
@@ -211,7 +248,7 @@ function getEnzoRuntime(): EnzoLiveRuntime {
 
 function getActiveQueueItem(rt: EnzoLiveRuntime): EnzoQueueItem {
   if (rt.queue.length === 0) {
-    rt.queue = buildRankedQueue(CANDIDATE_COMPANIES);
+    rt.queue = buildRankedQueue();
   }
   if (rt.queueIndex < 0 || rt.queueIndex >= rt.queue.length) {
     rt.queueIndex = 0;
@@ -256,12 +293,6 @@ function resolveTargetEndpoint(): string {
     process.env.SECURE_ENDPOINT_BASE_URL?.trim().replace(/\/+$/, "") ||
     "https://rd-core-digital.vercel.app";
   return `${baseUrl}/api/secure-endpoint`;
-}
-
-function resolveOutreachWebhookUrl(): string | null {
-  const raw = process.env.OUTREACH_WEBHOOK_URL?.trim();
-  if (!raw) return null;
-  return raw;
 }
 
 async function postSignedJson(
@@ -347,47 +378,108 @@ async function forwardLeadToSecureEndpoint(
   };
 }
 
-async function dispatchApprovedMessage(
-  payload: Record<string, unknown>
-): Promise<DispatchResult> {
-  const webhookUrl = resolveOutreachWebhookUrl();
-  if (!webhookUrl) {
-    return {
-      sent: false,
-      skippedNoTarget: true,
-      error: "OUTREACH_WEBHOOK_URL não configurado no ambiente.",
-    };
-  }
+async function sendImmediatelyToRecipient(params: {
+  to: string;
+  subject: string;
+  body: string;
+  leadPayload: Record<string, unknown>;
+}): Promise<DispatchResult> {
+  const resendKey = process.env.RESEND_API_KEY?.trim();
+  const fromEmail =
+    process.env.OUTREACH_FROM_EMAIL?.trim() || "onboarding@resend.dev";
+  const webhookUrl = process.env.OUTREACH_WEBHOOK_URL?.trim();
 
-  const secret = resolveHmacSecret();
-  const messagePayload: Record<string, unknown> = {
-    event: "lead.approved_and_send",
-    sent_at: new Date().toISOString(),
-    ...payload,
-  };
+  if (resendKey) {
+    try {
+      const res = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          from: fromEmail,
+          to: [params.to],
+          subject: params.subject,
+          text: params.body,
+        }),
+        cache: "no-store",
+      });
 
-  try {
-    const res = await postSignedJson(webhookUrl, messagePayload, secret);
-    if (!res.ok) {
+      if (!res.ok) {
+        const errText = await res.text();
+        return {
+          sent: false,
+          provider: "resend",
+          status: res.status,
+          error: `Resend recusou o envio (HTTP ${res.status}): ${errText}`,
+        };
+      }
+
+      return {
+        sent: true,
+        provider: "resend",
+        status: res.status,
+      };
+    } catch (err) {
       return {
         sent: false,
-        status: res.status,
-        error: `Falha no envio da mensagem (HTTP ${res.status}).`,
+        provider: "resend",
+        error:
+          err instanceof Error
+            ? err.message
+            : "Erro de rede ao enviar via Resend.",
       };
     }
-    return {
-      sent: true,
-      status: res.status,
-    };
-  } catch (err) {
-    return {
-      sent: false,
-      error:
-        err instanceof Error
-          ? err.message
-          : "Erro de rede ao disparar mensagem após aprovação.",
-    };
   }
+
+  if (webhookUrl) {
+    const secret = resolveHmacSecret();
+    try {
+      const res = await postSignedJson(
+        webhookUrl,
+        {
+          event: "lead.approved_send_now",
+          sent_at: new Date().toISOString(),
+          to: params.to,
+          subject: params.subject,
+          message: params.body,
+          ...params.leadPayload,
+        },
+        secret
+      );
+
+      if (!res.ok) {
+        return {
+          sent: false,
+          provider: "webhook",
+          status: res.status,
+          error: `Webhook de envio falhou (HTTP ${res.status}).`,
+        };
+      }
+
+      return {
+        sent: true,
+        provider: "webhook",
+        status: res.status,
+      };
+    } catch (err) {
+      return {
+        sent: false,
+        provider: "webhook",
+        error:
+          err instanceof Error
+            ? err.message
+            : "Erro de rede no webhook de envio.",
+      };
+    }
+  }
+
+  return {
+    sent: false,
+    error:
+      "Canal de envio não configurado na Vercel: define RESEND_API_KEY ou OUTREACH_WEBHOOK_URL para o e-mail sair imediatamente.",
+  };
 }
 
 export async function GET(req: NextRequest) {
@@ -445,8 +537,8 @@ export async function POST(req: NextRequest) {
 
       const activeItem = getActiveQueueItem(rt);
       rt.currentTask = `Enzo a processar comando: "${commandText}"`;
-      rt.nextTask = `Manter "${activeItem.company_name}" pronto para Sim/Não`;
-      rt.lastReply = `Comando recebido: "${commandText}". Empresa selecionada com maior afinidade: ${activeItem.company_name} (${activeItem.matchReason || "foco externo"}).`;
+      rt.nextTask = `Manter "${activeItem.company_name}" e mensagem prontos para Sim/Não`;
+      rt.lastReply = `Comando recebido: "${commandText}". Empresa selecionada: ${activeItem.company_name}. Podes rever a mensagem abaixo e clicar em Sim para enviar já.`;
       rt.lastError = null;
 
       return NextResponse.json(
@@ -475,6 +567,17 @@ export async function POST(req: NextRequest) {
         readOptionalText(rawItem.company) ||
         currentQueueItem.company_name;
       const email = readOptionalText(rawItem.email) || currentQueueItem.email;
+      const decisionMaker =
+        readOptionalText(rawItem.decision_maker) ||
+        currentQueueItem.decision_maker;
+      const website =
+        readOptionalText(rawItem.website) || currentQueueItem.website;
+      const notes = readOptionalText(rawItem.notes) || currentQueueItem.notes;
+      const emailSubject =
+        readOptionalText(rawItem.emailSubject) || currentQueueItem.emailSubject;
+      const emailBody =
+        readOptionalText(rawItem.emailBody) || currentQueueItem.emailBody;
+
       const rawStatus =
         readOptionalText(rawItem.status) || currentQueueItem.status;
       const normalizedStatus = rawStatus.toLowerCase();
@@ -490,45 +593,67 @@ export async function POST(req: NextRequest) {
       const outboundPayload: Record<string, unknown> = {
         company_name: companyName,
         email,
-        status: normalizedStatus,
+        decision_maker: decisionMaker,
+        website,
+        notes,
+        email_subject: emailSubject,
+        email_body: emailBody,
+        status: approved ? "contacted" : "rejected",
         origem: "enzo-autonomous-selector",
         decision: approved ? "Sim" : "Não",
         approved,
         confirm: approved,
-        send_message: approved,
       };
 
-      const decisionMaker = readOptionalText(rawItem.decision_maker);
-      if (decisionMaker) outboundPayload.decision_maker = decisionMaker;
-
-      const website = readOptionalText(rawItem.website);
-      if (website) outboundPayload.website = website;
-
-      const notes = readOptionalText(rawItem.notes);
-      if (notes) outboundPayload.notes = notes;
-
       let wasConflict = false;
-      let dispatchResult: DispatchResult = { sent: false };
 
       if (approved) {
         if (!companyName || !email || !isValidEmail(email)) {
-          rt.lastError =
-            "Empresa ou e-mail inválido ao tentar aprovar com Sim.";
+          rt.lastError = "Empresa ou e-mail do destinatário inválido.";
           return NextResponse.json(
-            { error: "Empresa e e-mail válido são obrigatórios." },
+            { error: "Empresa e e-mail válido do destinatário são obrigatórios." },
             { status: 400 }
           );
         }
 
-        rt.currentTask = `Aprovado "Sim" para ${companyName} — a registar e enviar mensagem`;
-        rt.nextTask = "Selecionar e carregar imediatamente a próxima empresa";
+        if (!emailSubject || !emailBody) {
+          rt.lastError = "Assunto e corpo da mensagem são obrigatórios para enviar.";
+          return NextResponse.json(
+            { error: "Assunto e mensagem não podem estar vazios." },
+            { status: 400 }
+          );
+        }
+
+        rt.currentTask = `A enviar mensagem agora para ${email} (${companyName})`;
+        rt.nextTask = "Carregar próxima empresa e mensagem";
+
+        const dispatch = await sendImmediatelyToRecipient({
+          to: email,
+          subject: emailSubject,
+          body: emailBody,
+          leadPayload: outboundPayload,
+        });
+
+        if (!dispatch.sent) {
+          rt.lastError =
+            dispatch.error ||
+            `Falha ao enviar mensagem imediatamente para ${email}.`;
+          rt.currentTask = `Falha no envio imediato para ${email}`;
+          return NextResponse.json(
+            {
+              ok: false,
+              error: rt.lastError,
+              dispatch,
+            },
+            { status: 502 }
+          );
+        }
 
         const forwarded = await forwardLeadToSecureEndpoint(outboundPayload);
         if (!forwarded.ok) {
           rt.lastError =
             forwarded.error ||
-            `Falha ao encaminhar aprovação de ${companyName} (HTTP ${forwarded.status}).`;
-          rt.currentTask = `Falha ao processar aprovação de ${companyName}`;
+            `Mensagem enviada, mas falhou o registo de ${companyName} (HTTP ${forwarded.status}).`;
           return NextResponse.json(
             {
               ok: false,
@@ -540,48 +665,33 @@ export async function POST(req: NextRequest) {
           );
         }
         wasConflict = Boolean(forwarded.conflict);
-        dispatchResult = await dispatchApprovedMessage(outboundPayload);
       }
 
       rt.queueIndex = (rt.queueIndex + 1) % rt.queue.length;
       const nextQueueItem = getActiveQueueItem(rt);
       const followingItem = rt.queue[(rt.queueIndex + 1) % rt.queue.length];
 
-      const regPart = wasConflict
-        ? `"${companyName}" já constava registado (sem duplicar)`
-        : `"${companyName}" registado`;
-
-      const sendPart = !approved
-        ? "descartado"
-        : dispatchResult.sent
-          ? "mensagem enviada"
-          : dispatchResult.skippedNoTarget
-            ? "envio pendente (OUTREACH_WEBHOOK_URL não configurado)"
-            : `falha no envio (${dispatchResult.error || "erro"})`;
-
       rt.currentTask = `Próxima selecionada pelo Enzo (Sim/Não): ${nextQueueItem.company_name}`;
       rt.nextTask = followingItem
         ? `Após esta decisão, apresentar: ${followingItem.company_name}`
         : "Pesquisar novo lote de empresas externas";
       rt.lastReply = approved
-        ? `Aprovado (Sim): ${regPart}; ${sendPart}. Próxima empresa selecionada: ${nextQueueItem.company_name}.`
-        : `Marcado (Não): "${companyName}" ${sendPart}. Próxima empresa selecionada: ${nextQueueItem.company_name}.`;
-      rt.lastError =
-        approved && !dispatchResult.sent && !dispatchResult.skippedNoTarget
-          ? dispatchResult.error || null
-          : null;
+        ? `Enviado imediatamente para ${email} (${companyName})${wasConflict ? " · lead já constava registado" : ""}. Próxima empresa carregada: ${nextQueueItem.company_name}.`
+        : `Marcado (Não): "${companyName}" descartado sem envio. Próxima empresa carregada: ${nextQueueItem.company_name}.`;
+      rt.lastError = null;
 
       return NextResponse.json(
         {
           ok: true,
           approved,
           conflict: wasConflict,
-          messageSent: dispatchResult.sent,
-          dispatch: dispatchResult,
+          messageSent: approved,
           savedItem: approved
             ? {
                 ...outboundPayload,
-                status: dispatchResult.sent ? "contacted" : normalizedStatus,
+                emailSubject,
+                emailBody,
+                status: "contacted",
               }
             : null,
           queueItem: nextQueueItem,
@@ -590,83 +700,14 @@ export async function POST(req: NextRequest) {
           currentTask: rt.currentTask,
           nextTask: rt.nextTask,
           reply: rt.lastReply,
-          ...(rt.lastError ? { warning: rt.lastError } : {}),
         },
         { status: 200 }
       );
     }
 
-    const companyName =
-      readOptionalText(input.company_name) ||
-      readOptionalText(input.company) ||
-      "";
-    const email = readOptionalText(input.email) || "";
-
-    if (!companyName || !email) {
-      return NextResponse.json(
-        { error: "Empresa e e-mail são obrigatórios." },
-        { status: 400 }
-      );
-    }
-
-    if (!isValidEmail(email)) {
-      return NextResponse.json(
-        { error: "Formato de e-mail inválido." },
-        { status: 400 }
-      );
-    }
-
-    const rawStatus = readOptionalText(input.status);
-    const normalizedStatus = (rawStatus || "pending").toLowerCase();
-    if (!ALLOWED_LEAD_STATUSES.has(normalizedStatus)) {
-      return NextResponse.json(
-        { error: "Estado de lead inválido." },
-        { status: 400 }
-      );
-    }
-
-    const outboundPayload: Record<string, unknown> = {
-      company_name: companyName,
-      email,
-      status: normalizedStatus,
-      origem: readOptionalText(input.origem) || "enzo-ui",
-    };
-
-    if ("decision" in input) outboundPayload.decision = input.decision;
-    if ("approved" in input) outboundPayload.approved = input.approved;
-    if ("confirm" in input) outboundPayload.confirm = input.confirm;
-
-    const decisionMaker = readOptionalText(input.decision_maker);
-    if (decisionMaker) outboundPayload.decision_maker = decisionMaker;
-
-    const website = readOptionalText(input.website);
-    if (website) outboundPayload.website = website;
-
-    const notes = readOptionalText(input.notes);
-    if (notes) outboundPayload.notes = notes;
-
-    const forwarded = await forwardLeadToSecureEndpoint(outboundPayload);
-    if (!forwarded.ok) {
-      rt.lastError =
-        forwarded.error || `Falha no proxy do Enzo (HTTP ${forwarded.status}).`;
-      rt.currentTask = `Falha ao enviar lead "${companyName}"`;
-    } else {
-      rt.lastError = null;
-      rt.currentTask = forwarded.conflict
-        ? `Lead "${companyName}" já registado (409 tratado)`
-        : `Lead "${companyName}" enviado ao endpoint seguro`;
-      rt.nextTask = "Aguardar próxima tarefa ou comando";
-    }
-
     return NextResponse.json(
-      {
-        ok: forwarded.ok,
-        conflict: Boolean(forwarded.conflict),
-        status: forwarded.status,
-        data: forwarded.data,
-        ...(forwarded.error ? { error: forwarded.error } : {}),
-      },
-      { status: forwarded.ok ? 200 : forwarded.status }
+      { error: "Ação não suportada neste endpoint." },
+      { status: 400 }
     );
   } catch (error) {
     console.error("[proxy-enzo] Falha no encaminhamento:", error);
