@@ -27,10 +27,26 @@ function resolveHmacSecret(): string | null {
   return null;
 }
 
+function resolveSupabaseConfig(): { url: string; serviceKey: string } | null {
+  const rawUrl =
+    process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || "";
+  const rawKey = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+
+  const url = rawUrl.trim().replace(/\/+$/, "");
+  const serviceKey = rawKey.trim();
+
+  if (!url || !serviceKey) return null;
+  return { url, serviceKey };
+}
+
 function readOptionalText(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const cleaned = value.trim();
   return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 function signPayload(rawBody: string, secret: string): string {
@@ -38,6 +54,27 @@ function signPayload(rawBody: string, secret: string): string {
     .createHmac("sha256", secret)
     .update(rawBody, "utf8")
     .digest("hex");
+}
+
+function verifyHmacSignature(
+  rawBody: string,
+  signatureHeader: string | null,
+  secret: string
+): boolean {
+  if (!signatureHeader) return false;
+  const trimmed = signatureHeader.trim();
+  const providedHex = trimmed.startsWith("sha256=")
+    ? trimmed.slice("sha256=".length).trim()
+    : trimmed;
+
+  if (!/^[0-9a-fA-F]{64}$/.test(providedHex)) return false;
+
+  const expectedHex = signPayload(rawBody, secret);
+  const a = Buffer.from(providedHex.toLowerCase(), "hex");
+  const b = Buffer.from(expectedHex.toLowerCase(), "hex");
+
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 export async function POST(req: NextRequest) {
@@ -50,9 +87,19 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const rawBody = await req.text();
+    const signatureHeader = req.headers.get("x-signature-256");
+
+    if (!verifyHmacSignature(rawBody, signatureHeader, secret)) {
+      return NextResponse.json(
+        { error: "Assinatura HMAC inválida ou em falta." },
+        { status: 401 }
+      );
+    }
+
     let body: unknown;
     try {
-      body = await req.json();
+      body = rawBody ? JSON.parse(rawBody) : null;
     } catch {
       return NextResponse.json(
         { error: "Corpo JSON inválido." },
@@ -68,6 +115,28 @@ export async function POST(req: NextRequest) {
     }
 
     const input = body as Record<string, unknown>;
+
+    // Regra de decisão manual (Sim / Não): se explicitamente rejeitado, não grava no Supabase
+    const explicitDecision = readOptionalText(input.decision)?.toLowerCase();
+    const explicitApproved = input.approved;
+    if (
+      explicitApproved === false ||
+      explicitDecision === "nao" ||
+      explicitDecision === "não" ||
+      explicitDecision === "no" ||
+      explicitDecision === "reject"
+    ) {
+      return NextResponse.json(
+        {
+          ok: true,
+          saved: false,
+          decision: "rejected",
+          message: "Registo descartado por decisão Não; nada foi gravado.",
+        },
+        { status: 200 }
+      );
+    }
+
     const companyName =
       readOptionalText(input.company_name) ||
       readOptionalText(input.company) ||
@@ -81,14 +150,31 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const requestedStatus = (
-      readOptionalText(input.status) || "pending"
-    ).toLowerCase();
-    const status = ALLOWED_LEAD_STATUSES.has(requestedStatus)
-      ? requestedStatus
-      : "pending";
+    if (!isValidEmail(email)) {
+      return NextResponse.json(
+        { error: "Formato de e-mail inválido." },
+        { status: 400 }
+      );
+    }
 
-    const outboundPayload: Record<string, string> = {
+    const rawStatus = readOptionalText(input.status);
+    const status = (rawStatus || "pending").toLowerCase();
+    if (!ALLOWED_LEAD_STATUSES.has(status)) {
+      return NextResponse.json(
+        { error: "Estado de lead inválido." },
+        { status: 400 }
+      );
+    }
+
+    const supabaseCfg = resolveSupabaseConfig();
+    if (!supabaseCfg) {
+      return NextResponse.json(
+        { error: "Configuração do Supabase incompleta no servidor." },
+        { status: 500 }
+      );
+    }
+
+    const leadRecord: Record<string, string> = {
       company_name: companyName,
       email,
       status,
@@ -97,56 +183,66 @@ export async function POST(req: NextRequest) {
 
     const decisionMaker = readOptionalText(input.decision_maker);
     if (decisionMaker) {
-      outboundPayload.decision_maker = decisionMaker;
+      leadRecord.decision_maker = decisionMaker;
     }
 
     const website = readOptionalText(input.website);
     if (website) {
-      outboundPayload.website = website;
+      leadRecord.website = website;
     }
 
     const notes = readOptionalText(input.notes);
     if (notes) {
-      outboundPayload.notes = notes;
+      leadRecord.notes = notes;
     }
 
-    const serializedBody = JSON.stringify(outboundPayload);
-    const hmacHex = signPayload(serializedBody, secret);
-
-    const baseOrigin =
-      req.nextUrl.origin || "https://rd-core-digital.vercel.app";
-    const endpointUrl = new URL("/api/secure-endpoint", baseOrigin).toString();
-
-    const response = await fetch(endpointUrl, {
+    const dbResponse = await fetch(`${supabaseCfg.url}/rest/v1/leads`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-signature-256": `sha256=${hmacHex}`,
+        apikey: supabaseCfg.serviceKey,
+        Authorization: `Bearer ${supabaseCfg.serviceKey}`,
+        Prefer: "return=representation",
       },
-      body: serializedBody,
+      body: JSON.stringify(leadRecord),
       cache: "no-store",
     });
 
-    const rawText = await response.text();
-    let parsedBody: unknown = rawText;
+    const dbText = await dbResponse.text();
+    let dbData: unknown = dbText;
     try {
-      parsedBody = rawText ? JSON.parse(rawText) : {};
+      dbData = dbText ? JSON.parse(dbText) : null;
     } catch {
-      parsedBody = { raw: rawText };
+      dbData = { raw: dbText };
+    }
+
+    if (!dbResponse.ok) {
+      console.error("[secure-endpoint] Falha ao inserir na tabela leads:", {
+        status: dbResponse.status,
+        data: dbData,
+      });
+      return NextResponse.json(
+        {
+          error: "Falha ao gravar lead no Supabase.",
+          status: dbResponse.status,
+          details: dbData,
+        },
+        { status: dbResponse.status >= 400 ? dbResponse.status : 500 }
+      );
     }
 
     return NextResponse.json(
       {
-        ok: response.ok,
-        status: response.status,
-        data: parsedBody,
+        ok: true,
+        saved: true,
+        lead: dbData,
       },
-      { status: response.ok ? 200 : response.status }
+      { status: 200 }
     );
   } catch (error) {
-    console.error("[proxy-enzo] Falha no encaminhamento:", error);
+    console.error("[secure-endpoint] Erro interno:", error);
     return NextResponse.json(
-      { error: "Erro interno no proxy do Enzo." },
+      { error: "Erro interno no endpoint seguro." },
       { status: 500 }
     );
   }
