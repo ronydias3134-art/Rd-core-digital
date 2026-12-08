@@ -1,9 +1,8 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
-type LeadStatus = "pending" | "contacted" | "qualified";
-type ConfirmationChoice = "yes" | "no" | null;
+type LeadStatus = "pending" | "contacted" | "qualified" | "closed" | "rejected";
 
 interface LeadRecord {
   id?: string;
@@ -16,12 +15,87 @@ interface LeadRecord {
   notes?: string | null;
 }
 
+interface QueueItem {
+  id: string;
+  company_name: string;
+  decision_maker?: string | null;
+  email: string;
+  website?: string | null;
+  status?: LeadStatus | string | null;
+  notes?: string | null;
+  objective?: string | null;
+  similarityScore?: number;
+  matchReason?: string;
+}
+
 interface EnzoLiveState {
   currentTask: string;
   nextTask: string;
   lastError: string | null;
   lastUpdatedAt: string;
   lastReply?: string | null;
+  queuePosition?: string;
+}
+
+const DEFAULT_QUEUE_ITEM: QueueItem = {
+  id: "task-1",
+  company_name: "Nordic SaaS Growth Studio",
+  decision_maker: "Mikkel Lind",
+  email: "hello@nordicsaasgrowth.example",
+  website: "https://nordicsaasgrowth.example",
+  status: "pending",
+  notes:
+    "Mercado externo — estúdio SaaS e produtos digitais com automação de funil e workflows.",
+};
+
+function normalizeStatus(value: unknown): LeadStatus {
+  if (typeof value !== "string") return "pending";
+  const cleaned = value.trim().toLowerCase();
+  if (
+    cleaned === "pending" ||
+    cleaned === "contacted" ||
+    cleaned === "qualified" ||
+    cleaned === "closed" ||
+    cleaned === "rejected"
+  ) {
+    return cleaned;
+  }
+  return "pending";
+}
+
+function normalizeQueueItem(raw: Partial<QueueItem> | null | undefined): QueueItem {
+  const base = raw || {};
+  return {
+    id:
+      typeof base.id === "string" && base.id.trim().length > 0
+        ? base.id.trim()
+        : DEFAULT_QUEUE_ITEM.id,
+    company_name:
+      typeof base.company_name === "string" && base.company_name.trim().length > 0
+        ? base.company_name.trim()
+        : DEFAULT_QUEUE_ITEM.company_name,
+    decision_maker:
+      typeof base.decision_maker === "string"
+        ? base.decision_maker
+        : DEFAULT_QUEUE_ITEM.decision_maker || "",
+    email:
+      typeof base.email === "string" && base.email.trim().length > 0
+        ? base.email.trim()
+        : DEFAULT_QUEUE_ITEM.email,
+    website:
+      typeof base.website === "string"
+        ? base.website
+        : DEFAULT_QUEUE_ITEM.website || "",
+    status: normalizeStatus(base.status),
+    notes:
+      typeof base.notes === "string"
+        ? base.notes
+        : DEFAULT_QUEUE_ITEM.notes || "",
+    objective: typeof base.objective === "string" ? base.objective : "",
+    similarityScore:
+      typeof base.similarityScore === "number" ? base.similarityScore : undefined,
+    matchReason: typeof base.matchReason === "string" ? base.matchReason : undefined,
+  };
 }
 
 const styles: Record<string, React.CSSProperties> = {
@@ -110,21 +184,21 @@ const styles: Record<string, React.CSSProperties> = {
     gap: "10px",
   },
   choiceBtn: {
-    padding: "10px 12px",
+    padding: "12px 14px",
     borderRadius: "8px",
-    fontSize: "14px",
-    fontWeight: 600,
+    fontSize: "15px",
+    fontWeight: 700,
     border: "1px solid #404040",
     backgroundColor: "#171717",
-    color: "#e5e5e5",
+    color: "#ffffff",
     cursor: "pointer",
   },
-  choiceYesActive: {
+  choiceYes: {
     border: "1px solid #10b981",
     backgroundColor: "#065f46",
     color: "#ffffff",
   },
-  choiceNoActive: {
+  choiceNo: {
     border: "1px solid #f43f5e",
     backgroundColor: "#881337",
     color: "#ffffff",
@@ -171,7 +245,7 @@ const styles: Record<string, React.CSSProperties> = {
   sectionTitle: {
     fontSize: "16px",
     fontWeight: 600,
-    margin: "0 0 10px 0",
+    margin: 0,
     color: "#f5f5f5",
   },
   leadCard: {
@@ -242,15 +316,22 @@ const styles: Record<string, React.CSSProperties> = {
 };
 
 export default function EnzoPage() {
-  const [companyName, setCompanyName] = useState("");
-  const [decisionMaker, setDecisionMaker] = useState("");
-  const [email, setEmail] = useState("");
-  const [website, setWebsite] = useState("");
+  const [activeItemId, setActiveItemId] = useState<string>(DEFAULT_QUEUE_ITEM.id);
+  const [companyName, setCompanyName] = useState<string>(
+    DEFAULT_QUEUE_ITEM.company_name
+  );
+  const [decisionMaker, setDecisionMaker] = useState<string>(
+    DEFAULT_QUEUE_ITEM.decision_maker || ""
+  );
+  const [email, setEmail] = useState<string>(DEFAULT_QUEUE_ITEM.email);
+  const [website, setWebsite] = useState<string>(DEFAULT_QUEUE_ITEM.website || "");
   const [status, setStatus] = useState<LeadStatus>("pending");
-  const [notes, setNotes] = useState("");
-  const [confirmation, setConfirmation] = useState<ConfirmationChoice>(null);
+  const [notes, setNotes] = useState<string>(DEFAULT_QUEUE_ITEM.notes || "");
 
-  const [submitting, setSubmitting] = useState(false);
+  const [deciding, setDeciding] = useState(false);
+  const decidingRef = useRef(false);
+  const lastSignatureRef = useRef<string | null>(null);
+
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [feedbackInfo, setFeedbackInfo] = useState<string | null>(null);
   const [feedbackSuccess, setFeedbackSuccess] = useState<string | null>(null);
@@ -259,14 +340,35 @@ export default function EnzoPage() {
   const [enzoCommand, setEnzoCommand] = useState("");
   const [sendingCommand, setSendingCommand] = useState(false);
   const [enzoState, setEnzoState] = useState<EnzoLiveState>({
-    currentTask: "Em espera de instrução ou registo de lead",
-    nextTask: "Aguardar próximo comando direto ou envio de lead",
+    currentTask: `Enzo selecionou a melhor empresa para ti (Sim/Não): ${DEFAULT_QUEUE_ITEM.company_name}`,
+    nextTask: "Após Sim/Não, apresentar próxima empresa selecionada",
     lastError: null,
     lastUpdatedAt: new Date().toLocaleTimeString("pt-PT"),
     lastReply: null,
+    queuePosition: "1/4",
   });
 
+  function applyQueueItem(
+    rawItem: Partial<QueueItem> | null | undefined,
+    force = false
+  ) {
+    const item = normalizeQueueItem(rawItem);
+    const sig = `${item.id}|${item.company_name}|${item.email}|${item.decision_maker || ""}|${item.website || ""}|${item.status || "pending"}|${item.notes || ""}`;
+    if (!force && lastSignatureRef.current === sig) {
+      return;
+    }
+    lastSignatureRef.current = sig;
+    setActiveItemId(item.id);
+    setCompanyName(item.company_name);
+    setDecisionMaker(item.decision_maker || "");
+    setEmail(item.email);
+    setWebsite(item.website || "");
+    setStatus(normalizeStatus(item.status));
+    setNotes(item.notes || "");
+  }
+
   useEffect(() => {
+    applyQueueItem(DEFAULT_QUEUE_ITEM, true);
     let active = true;
 
     async function pollEnzo() {
@@ -296,25 +398,23 @@ export default function EnzoPage() {
         try {
           const parsed = JSON.parse(raw) as {
             currentTask?: string;
-            current_task?: string;
             nextTask?: string;
-            next_task?: string;
             lastError?: string | null;
-            last_error?: string | null;
             reply?: string | null;
+            queueItem?: QueueItem;
+            queuePosition?: string;
           };
 
+          if (parsed.queueItem && !decidingRef.current) {
+            applyQueueItem(parsed.queueItem, false);
+          }
+
           setEnzoState((prev) => ({
-            currentTask:
-              parsed.currentTask || parsed.current_task || prev.currentTask,
-            nextTask: parsed.nextTask || parsed.next_task || prev.nextTask,
-            lastError:
-              parsed.lastError !== undefined
-                ? parsed.lastError
-                : parsed.last_error !== undefined
-                ? parsed.last_error
-                : null,
+            currentTask: parsed.currentTask || prev.currentTask,
+            nextTask: parsed.nextTask || prev.nextTask,
+            lastError: parsed.lastError !== undefined ? parsed.lastError : null,
             lastReply: parsed.reply ?? prev.lastReply,
+            queuePosition: parsed.queuePosition || prev.queuePosition,
             lastUpdatedAt: nowTime,
           }));
         } catch {
@@ -352,7 +452,7 @@ export default function EnzoPage() {
     setEnzoState((prev) => ({
       ...prev,
       currentTask: `A processar comando direto: "${text}"`,
-      nextTask: "Validar resposta do Enzo e atualizar estado",
+      nextTask: "Atualizar resposta do Enzo e manter fila ativa",
       lastError: null,
       lastUpdatedAt: nowTime,
     }));
@@ -374,6 +474,7 @@ export default function EnzoPage() {
         reply?: string;
         currentTask?: string;
         nextTask?: string;
+        queueItem?: QueueItem;
       } = {};
       try {
         data = raw ? JSON.parse(raw) : {};
@@ -393,11 +494,14 @@ export default function EnzoPage() {
         return;
       }
 
+      if (data.queueItem && !decidingRef.current) {
+        applyQueueItem(data.queueItem, false);
+      }
+
       setEnzoState((prev) => ({
         ...prev,
-        currentTask:
-          data.currentTask || `Comando recebido pelo Enzo: "${text}"`,
-        nextTask: data.nextTask || "A aguardar próxima instrução ou lead",
+        currentTask: data.currentTask || `Comando recebido pelo Enzo: "${text}"`,
+        nextTask: data.nextTask || prev.nextTask,
         lastReply: data.reply || "Comando registado pelo Enzo.",
         lastError: null,
         lastUpdatedAt: doneTime,
@@ -416,135 +520,123 @@ export default function EnzoPage() {
     }
   }
 
-  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
+  async function handleQueueDecision(approved: boolean) {
     setFeedbackError(null);
     setFeedbackInfo(null);
     setFeedbackSuccess(null);
 
-    const cleanCompany = companyName.trim();
-    const cleanEmail = email.trim();
+    const cleanCompany = companyName.trim() || DEFAULT_QUEUE_ITEM.company_name;
+    const cleanEmail = email.trim() || DEFAULT_QUEUE_ITEM.email;
 
-    if (!cleanCompany || !cleanEmail) {
-      setFeedbackError("Preenche pelo menos a empresa e o e-mail.");
-      return;
-    }
-
-    if (confirmation === null) {
-      setFeedbackError("Seleciona Sim ou Não antes de guardar o lead.");
-      return;
-    }
-
-    const isApproved = confirmation === "yes";
-
-    setSubmitting(true);
+    const startTime = new Date().toLocaleTimeString("pt-PT");
+    decidingRef.current = true;
+    setDeciding(true);
     setEnzoState((prev) => ({
       ...prev,
-      currentTask: `A enviar lead "${cleanCompany}" para /api/proxy-enzo`,
-      nextTask: isApproved
-        ? "Gravar registo e confirmar estado na base de dados"
-        : "Registar decisão Não sem gravar lead",
+      currentTask: approved
+        ? `A aprovar "Sim" e gravar "${cleanCompany}"`
+        : `A marcar "Não" e chamar próxima empresa selecionada`,
+      nextTask: "Carregar imediatamente a próxima empresa selecionada",
       lastError: null,
-      lastUpdatedAt: new Date().toLocaleTimeString("pt-PT"),
+      lastUpdatedAt: startTime,
     }));
 
     try {
-      const payload: Record<string, string | boolean> = {
-        company_name: cleanCompany,
-        email: cleanEmail,
-        status,
-        origem: "enzo-ui",
-        decision: isApproved ? "Sim" : "Não",
-        approved: isApproved,
-      };
-
-      if (decisionMaker.trim()) payload.decision_maker = decisionMaker.trim();
-      if (website.trim()) payload.website = website.trim();
-      if (notes.trim()) payload.notes = notes.trim();
-
       const res = await fetch("/api/proxy-enzo", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          action: "decision",
+          approved,
+          item: {
+            id: activeItemId,
+            company_name: cleanCompany,
+            decision_maker: decisionMaker.trim(),
+            email: cleanEmail,
+            website: website.trim(),
+            status,
+            notes: notes.trim(),
+          },
+        }),
       });
 
       const rawText = await res.text();
-      let data: { ok?: boolean; error?: string; lead?: LeadRecord } = {};
+      let data: {
+        ok?: boolean;
+        error?: string;
+        savedItem?: QueueItem | null;
+        queueItem?: QueueItem;
+        queuePosition?: string;
+        currentTask?: string;
+        nextTask?: string;
+        reply?: string;
+      } = {};
       try {
         data = rawText ? JSON.parse(rawText) : {};
       } catch {
         data = { error: rawText || "Resposta inválida do servidor." };
       }
 
-      const nowTime = new Date().toLocaleTimeString("pt-PT");
+      const doneTime = new Date().toLocaleTimeString("pt-PT");
 
       if (!res.ok || data.error) {
-        const errMsg = data.error || `Falha ao guardar (HTTP ${res.status}).`;
+        const errMsg =
+          data.error || `Falha ao processar decisão (HTTP ${res.status}).`;
         setFeedbackError(errMsg);
         setEnzoState((prev) => ({
           ...prev,
-          currentTask: `Falha no envio do lead "${cleanCompany}"`,
+          currentTask: "Falha ao processar decisão",
           lastError: errMsg,
-          lastUpdatedAt: nowTime,
+          lastUpdatedAt: doneTime,
         }));
         return;
       }
 
-      if (!isApproved) {
-        setFeedbackInfo(
-          `Lead "${cleanCompany}" não gravado (confirmado como Não).`
+      if (approved) {
+        const recorded: LeadRecord = data.savedItem || {
+          company_name: cleanCompany,
+          decision_maker: decisionMaker.trim() || null,
+          email: cleanEmail,
+          website: website.trim() || null,
+          status,
+          notes: notes.trim() || null,
+        };
+        setSavedLeads((prev) => [recorded, ...prev]);
+        setFeedbackSuccess(
+          `Aprovado (Sim): "${recorded.company_name}" gravado. Próxima empresa carregada.`
         );
-        setEnzoState((prev) => ({
-          ...prev,
-          currentTask: `Lead "${cleanCompany}" ignorado por confirmação Não`,
-          nextTask: "A aguardar próximo lead ou comando",
-          lastError: null,
-          lastUpdatedAt: nowTime,
-        }));
-        setConfirmation(null);
-        return;
+      } else {
+        setFeedbackInfo(
+          "Marcado como Não. Enzo avançou logo para a próxima empresa selecionada."
+        );
       }
 
-      const createdLead: LeadRecord = data.lead || {
-        company_name: cleanCompany,
-        decision_maker: decisionMaker.trim() || null,
-        email: cleanEmail,
-        website: website.trim() || null,
-        status,
-        notes: notes.trim() || null,
-      };
+      if (data.queueItem) {
+        applyQueueItem(data.queueItem, true);
+      }
 
-      setSavedLeads((prev) => [createdLead, ...prev]);
-      setFeedbackSuccess(
-        `Lead "${createdLead.company_name}" gravado com sucesso (${createdLead.status}).`
-      );
       setEnzoState((prev) => ({
         ...prev,
-        currentTask: `Lead "${createdLead.company_name}" gravado (${createdLead.status})`,
-        nextTask: "Pronto para próximo lead ou instrução ao Enzo",
+        currentTask: data.currentTask || prev.currentTask,
+        nextTask: data.nextTask || prev.nextTask,
+        lastReply: data.reply || prev.lastReply,
+        queuePosition: data.queuePosition || prev.queuePosition,
         lastError: null,
-        lastUpdatedAt: nowTime,
+        lastUpdatedAt: doneTime,
       }));
-
-      setCompanyName("");
-      setDecisionMaker("");
-      setEmail("");
-      setWebsite("");
-      setNotes("");
-      setStatus("pending");
-      setConfirmation(null);
     } catch (err) {
       const errMsg =
-        err instanceof Error ? err.message : "Erro de rede ao enviar.";
+        err instanceof Error ? err.message : "Erro de rede ao enviar decisão.";
       setFeedbackError(errMsg);
       setEnzoState((prev) => ({
         ...prev,
-        currentTask: `Erro de rede ao enviar "${cleanCompany}"`,
+        currentTask: "Erro de rede ao processar Sim/Não",
         lastError: errMsg,
         lastUpdatedAt: new Date().toLocaleTimeString("pt-PT"),
       }));
     } finally {
-      setSubmitting(false);
+      decidingRef.current = false;
+      setDeciding(false);
     }
   }
 
@@ -553,21 +645,27 @@ export default function EnzoPage() {
       <div style={styles.container}>
         <header style={styles.header}>
           <p style={styles.badge}>Comando RD · Enzo</p>
-          <h1 style={styles.title}>Registo de Leads</h1>
+          <h1 style={styles.title}>Seleção do Enzo · Sim / Não</h1>
           <p style={styles.subtitle}>
-            Envio autenticado via servidor para a base de dados.
+            Enzo seleciona a empresa mais alinhada — clica em Sim ou Não para avançar.
           </p>
         </header>
 
-        <form onSubmit={handleSubmit} style={styles.card}>
+        <div style={styles.card}>
+          <div style={styles.leadHeader}>
+            <span style={styles.label}>Empresa selecionada pelo Enzo</span>
+            <span style={styles.statusPill}>
+              Fila {enzoState.queuePosition || "1/4"}
+            </span>
+          </div>
+
           <div style={styles.fieldGroup}>
             <label style={styles.label}>Empresa *</label>
             <input
               type="text"
-              required
               value={companyName}
               onChange={(e) => setCompanyName(e.target.value)}
-              placeholder="Ex.: Atlântico Soluções Lda"
+              placeholder="A carregar pelo Enzo..."
               style={styles.input}
             />
           </div>
@@ -576,10 +674,9 @@ export default function EnzoPage() {
             <label style={styles.label}>E-mail *</label>
             <input
               type="email"
-              required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="contacto@empresa.com"
+              placeholder="A carregar pelo Enzo..."
               style={styles.input}
             />
           </div>
@@ -590,7 +687,7 @@ export default function EnzoPage() {
               type="text"
               value={decisionMaker}
               onChange={(e) => setDecisionMaker(e.target.value)}
-              placeholder="Nome do responsável"
+              placeholder="A carregar pelo Enzo..."
               style={styles.input}
             />
           </div>
@@ -601,7 +698,7 @@ export default function EnzoPage() {
               type="text"
               value={website}
               onChange={(e) => setWebsite(e.target.value)}
-              placeholder="https://empresa.com"
+              placeholder="A carregar pelo Enzo..."
               style={styles.input}
             />
           </div>
@@ -616,42 +713,48 @@ export default function EnzoPage() {
               <option value="pending">pending</option>
               <option value="contacted">contacted</option>
               <option value="qualified">qualified</option>
+              <option value="closed">closed</option>
+              <option value="rejected">rejected</option>
             </select>
           </div>
 
           <div style={styles.fieldGroup}>
-            <label style={styles.label}>Notas</label>
+            <label style={styles.label}>Notas / Contexto</label>
             <textarea
               rows={3}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="Contexto ou observações..."
+              placeholder="A carregar pelo Enzo..."
               style={styles.input}
             />
           </div>
 
           <div style={styles.confirmBox}>
-            <span style={styles.label}>Confirmar gravação deste lead? *</span>
+            <span style={styles.label}>Aprovar e chamar próxima empresa?</span>
             <div style={styles.confirmGrid}>
               <button
                 type="button"
-                onClick={() => setConfirmation("yes")}
+                disabled={deciding}
+                onClick={() => handleQueueDecision(true)}
                 style={{
                   ...styles.choiceBtn,
-                  ...(confirmation === "yes" ? styles.choiceYesActive : {}),
+                  ...styles.choiceYes,
+                  ...(deciding ? styles.buttonDisabled : {}),
                 }}
               >
-                Sim
+                {deciding ? "A processar..." : "Sim"}
               </button>
               <button
                 type="button"
-                onClick={() => setConfirmation("no")}
+                disabled={deciding}
+                onClick={() => handleQueueDecision(false)}
                 style={{
                   ...styles.choiceBtn,
-                  ...(confirmation === "no" ? styles.choiceNoActive : {}),
+                  ...styles.choiceNo,
+                  ...(deciding ? styles.buttonDisabled : {}),
                 }}
               >
-                Não
+                {deciding ? "A processar..." : "Não"}
               </button>
             </div>
           </div>
@@ -675,18 +778,7 @@ export default function EnzoPage() {
               </div>
             ) : null}
           </div>
-
-          <button
-            type="submit"
-            disabled={submitting}
-            style={{
-              ...styles.button,
-              ...(submitting ? styles.buttonDisabled : {}),
-            }}
-          >
-            <span>{submitting ? "A enviar..." : "Guardar Lead"}</span>
-          </button>
-        </form>
+        </div>
 
         <section style={styles.card} aria-live="polite">
           <div style={styles.leadHeader}>
@@ -746,8 +838,8 @@ export default function EnzoPage() {
 
         {savedLeads.length > 0 ? (
           <section>
-            <h2 style={styles.sectionTitle}>Enviados nesta sessão</h2>
-            <div>
+            <h2 style={styles.sectionTitle}>Aprovados (Sim) nesta sessão</h2>
+            <div style={{ marginTop: "10px" }}>
               {savedLeads.map((item, idx) => (
                 <div
                   key={item.id || `${item.email}-${idx}`}
