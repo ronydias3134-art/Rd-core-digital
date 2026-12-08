@@ -39,15 +39,15 @@ const CANDIDATE_COMPANIES: Array<
 > = [
   {
     id: "task-1",
-    company_name: "Nordic SaaS Growth Studio",
+    company_name: "Nordic OaaS Growth Studio",
     decision_maker: "Mikkel Lind",
-    email: "hello@nordicsaasgrowth.example",
-    website: "https://nordicsaasgrowth.example",
+    email: "hello@nordicoaasgrowth.example",
+    website: "https://nordicoaasgrowth.example",
     status: "pending",
     notes:
-      "Mercado externo — estúdio SaaS e produtos digitais com automação de funil e workflows.",
+      "Mercado externo — operação OaaS e produtos digitais com automação de funil e workflows.",
     objective:
-      "Selecionada por alta afinidade com produtos digitais e automação em mercados externos.",
+      "Selecionada por alta afinidade com operação OaaS e automação em mercados externos.",
   },
   {
     id: "task-2",
@@ -57,7 +57,7 @@ const CANDIDATE_COMPANIES: Array<
     website: "https://kestreldigital.example",
     status: "pending",
     notes:
-      "Mercado externo — operação digital focada em automação de processos e receita recorrente.",
+      "Mercado externo — operação OaaS focada em automação de processos e receita recorrente.",
     objective:
       "Validar oportunidade externa e avançar para a próxima tarefa da fila.",
   },
@@ -69,21 +69,21 @@ const CANDIDATE_COMPANIES: Array<
     website: "https://verbenaworkflow.example",
     status: "pending",
     notes:
-      "Mercado externo — equipa digital com foco em ferramentas web e automação B2B.",
+      "Mercado externo — equipa digital com foco em operações OaaS e automação B2B.",
     objective:
       "Decidir Sim ou Não e chamar a tarefa seguinte na fila do Enzo.",
   },
   {
     id: "task-4",
-    company_name: "Brightline MicroSaaS Co",
+    company_name: "Brightline MicroOaaS Co",
     decision_maker: "Claire Bennett",
-    email: "claire@brightlinemicrosaas.example",
-    website: "https://brightlinemicrosaas.example",
+    email: "claire@brightlinemicrooaas.example",
+    website: "https://brightlinemicrooaas.example",
     status: "pending",
     notes:
-      "Mercado externo — criação de produtos digitais e automação de aquisição.",
+      "Mercado externo — criação de produtos digitais e automação de aquisição OaaS.",
     objective:
-      "Avaliar afinidade com ecossistema de produtos digitais externos.",
+      "Avaliar afinidade com ecossistema OaaS externo.",
   },
 ];
 
@@ -118,7 +118,7 @@ function scoreSimilarityToUs(
   const reasons: string[] = [];
 
   const digitalKeywords = [
-    "saas",
+    "oaas",
     "digital",
     "automação",
     "automacao",
@@ -127,14 +127,14 @@ function scoreSimilarityToUs(
     "software",
     "web",
     "ai",
-    "microsaas",
+    "recorrente",
   ];
   const matchedKeywords = digitalKeywords.filter((kw) =>
     combined.includes(kw)
   );
   if (matchedKeywords.length > 0) {
     score += matchedKeywords.length * 15;
-    reasons.push(`afinidade digital (${matchedKeywords.slice(0, 3).join(", ")})`);
+    reasons.push(`afinidade OaaS (${matchedKeywords.slice(0, 3).join(", ")})`);
   }
 
   if (combined.includes("mercado externo") || combined.includes("b2b")) {
@@ -255,6 +255,7 @@ async function forwardLeadToSecureEndpoint(
   payload: Record<string, unknown>
 ): Promise<{
   ok: boolean;
+  conflict?: boolean;
   status: number;
   data: unknown;
   error?: string;
@@ -291,6 +292,15 @@ async function forwardLeadToSecureEndpoint(
     parsedBody = { raw: rawText };
   }
 
+  if (response.status === 409) {
+    return {
+      ok: true,
+      conflict: true,
+      status: 409,
+      data: parsedBody,
+    };
+  }
+
   if (!response.ok) {
     return {
       ok: false,
@@ -302,6 +312,7 @@ async function forwardLeadToSecureEndpoint(
 
   return {
     ok: true,
+    conflict: false,
     status: response.status,
     data: parsedBody,
   };
@@ -423,6 +434,8 @@ export async function POST(req: NextRequest) {
       const notes = readOptionalText(rawItem.notes);
       if (notes) outboundPayload.notes = notes;
 
+      let wasConflict = false;
+
       if (approved) {
         if (!companyName || !email || !isValidEmail(email)) {
           rt.lastError =
@@ -452,6 +465,7 @@ export async function POST(req: NextRequest) {
             { status: forwarded.status }
           );
         }
+        wasConflict = Boolean(forwarded.conflict);
       }
 
       rt.queueIndex = (rt.queueIndex + 1) % rt.queue.length;
@@ -463,7 +477,9 @@ export async function POST(req: NextRequest) {
         ? `Após esta decisão, apresentar: ${followingItem.company_name}`
         : "Pesquisar novo lote de empresas externas";
       rt.lastReply = approved
-        ? `Aprovado (Sim): "${companyName}" registado. Próxima empresa selecionada: ${nextQueueItem.company_name}.`
+        ? wasConflict
+          ? `Aprovado (Sim): "${companyName}" já constava registado (sem duplicar). Próxima empresa selecionada: ${nextQueueItem.company_name}.`
+          : `Aprovado (Sim): "${companyName}" registado. Próxima empresa selecionada: ${nextQueueItem.company_name}.`
         : `Marcado (Não): "${companyName}" descartado. Próxima empresa selecionada: ${nextQueueItem.company_name}.`;
       rt.lastError = null;
 
@@ -471,6 +487,7 @@ export async function POST(req: NextRequest) {
         {
           ok: true,
           approved,
+          conflict: wasConflict,
           savedItem: approved ? outboundPayload : null,
           queueItem: nextQueueItem,
           upcomingQueueItem: followingItem,
@@ -539,13 +556,16 @@ export async function POST(req: NextRequest) {
       rt.currentTask = `Falha ao enviar lead "${companyName}"`;
     } else {
       rt.lastError = null;
-      rt.currentTask = `Lead "${companyName}" enviado ao endpoint seguro`;
+      rt.currentTask = forwarded.conflict
+        ? `Lead "${companyName}" já registado (409 tratado)`
+        : `Lead "${companyName}" enviado ao endpoint seguro`;
       rt.nextTask = "Aguardar próxima tarefa ou comando";
     }
 
     return NextResponse.json(
       {
         ok: forwarded.ok,
+        conflict: Boolean(forwarded.conflict),
         status: forwarded.status,
         data: forwarded.data,
         ...(forwarded.error ? { error: forwarded.error } : {}),
