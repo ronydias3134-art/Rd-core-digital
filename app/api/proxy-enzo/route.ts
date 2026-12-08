@@ -34,6 +34,13 @@ interface EnzoLiveRuntime {
   queue: EnzoQueueItem[];
 }
 
+interface DispatchResult {
+  sent: boolean;
+  skippedNoTarget?: boolean;
+  status?: number;
+  error?: string;
+}
+
 const CANDIDATE_COMPANIES: Array<
   Omit<EnzoQueueItem, "similarityScore" | "matchReason">
 > = [
@@ -251,6 +258,47 @@ function resolveTargetEndpoint(): string {
   return `${baseUrl}/api/secure-endpoint`;
 }
 
+function resolveOutreachWebhookUrl(): string | null {
+  const raw = process.env.OUTREACH_WEBHOOK_URL?.trim();
+  if (!raw) return null;
+  return raw;
+}
+
+async function postSignedJson(
+  url: string,
+  payload: Record<string, unknown>,
+  secret: string | null
+): Promise<{ ok: boolean; status: number; data: unknown }> {
+  const serializedBody = JSON.stringify(payload);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (secret) {
+    headers["x-signature-256"] = `sha256=${signPayload(serializedBody, secret)}`;
+  }
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers,
+    body: serializedBody,
+    cache: "no-store",
+  });
+
+  const rawText = await response.text();
+  let parsedBody: unknown = rawText;
+  try {
+    parsedBody = rawText ? JSON.parse(rawText) : {};
+  } catch {
+    parsedBody = { raw: rawText };
+  }
+
+  return {
+    ok: response.ok,
+    status: response.status,
+    data: parsedBody,
+  };
+}
+
 async function forwardLeadToSecureEndpoint(
   payload: Record<string, unknown>
 ): Promise<{
@@ -270,52 +318,76 @@ async function forwardLeadToSecureEndpoint(
     };
   }
 
-  const serializedBody = JSON.stringify(payload);
-  const hmacHex = signPayload(serializedBody, secret);
   const endpointUrl = resolveTargetEndpoint();
+  const result = await postSignedJson(endpointUrl, payload, secret);
 
-  const response = await fetch(endpointUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-signature-256": `sha256=${hmacHex}`,
-    },
-    body: serializedBody,
-    cache: "no-store",
-  });
-
-  const rawText = await response.text();
-  let parsedBody: unknown = rawText;
-  try {
-    parsedBody = rawText ? JSON.parse(rawText) : {};
-  } catch {
-    parsedBody = { raw: rawText };
-  }
-
-  if (response.status === 409) {
+  if (result.status === 409) {
     return {
       ok: true,
       conflict: true,
       status: 409,
-      data: parsedBody,
+      data: result.data,
     };
   }
 
-  if (!response.ok) {
+  if (!result.ok) {
     return {
       ok: false,
-      status: response.status,
-      data: parsedBody,
-      error: `Falha no endpoint seguro (HTTP ${response.status}).`,
+      status: result.status,
+      data: result.data,
+      error: `Falha no endpoint seguro (HTTP ${result.status}).`,
     };
   }
 
   return {
     ok: true,
     conflict: false,
-    status: response.status,
-    data: parsedBody,
+    status: result.status,
+    data: result.data,
   };
+}
+
+async function dispatchApprovedMessage(
+  payload: Record<string, unknown>
+): Promise<DispatchResult> {
+  const webhookUrl = resolveOutreachWebhookUrl();
+  if (!webhookUrl) {
+    return {
+      sent: false,
+      skippedNoTarget: true,
+      error: "OUTREACH_WEBHOOK_URL não configurado no ambiente.",
+    };
+  }
+
+  const secret = resolveHmacSecret();
+  const messagePayload: Record<string, unknown> = {
+    event: "lead.approved_and_send",
+    sent_at: new Date().toISOString(),
+    ...payload,
+  };
+
+  try {
+    const res = await postSignedJson(webhookUrl, messagePayload, secret);
+    if (!res.ok) {
+      return {
+        sent: false,
+        status: res.status,
+        error: `Falha no envio da mensagem (HTTP ${res.status}).`,
+      };
+    }
+    return {
+      sent: true,
+      status: res.status,
+    };
+  } catch (err) {
+    return {
+      sent: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : "Erro de rede ao disparar mensagem após aprovação.",
+    };
+  }
 }
 
 export async function GET(req: NextRequest) {
@@ -423,6 +495,7 @@ export async function POST(req: NextRequest) {
         decision: approved ? "Sim" : "Não",
         approved,
         confirm: approved,
+        send_message: approved,
       };
 
       const decisionMaker = readOptionalText(rawItem.decision_maker);
@@ -435,6 +508,7 @@ export async function POST(req: NextRequest) {
       if (notes) outboundPayload.notes = notes;
 
       let wasConflict = false;
+      let dispatchResult: DispatchResult = { sent: false };
 
       if (approved) {
         if (!companyName || !email || !isValidEmail(email)) {
@@ -446,7 +520,7 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        rt.currentTask = `Aprovado "Sim" para ${companyName} — a encaminhar`;
+        rt.currentTask = `Aprovado "Sim" para ${companyName} — a registar e enviar mensagem`;
         rt.nextTask = "Selecionar e carregar imediatamente a próxima empresa";
 
         const forwarded = await forwardLeadToSecureEndpoint(outboundPayload);
@@ -466,35 +540,57 @@ export async function POST(req: NextRequest) {
           );
         }
         wasConflict = Boolean(forwarded.conflict);
+        dispatchResult = await dispatchApprovedMessage(outboundPayload);
       }
 
       rt.queueIndex = (rt.queueIndex + 1) % rt.queue.length;
       const nextQueueItem = getActiveQueueItem(rt);
       const followingItem = rt.queue[(rt.queueIndex + 1) % rt.queue.length];
 
+      const regPart = wasConflict
+        ? `"${companyName}" já constava registado (sem duplicar)`
+        : `"${companyName}" registado`;
+
+      const sendPart = !approved
+        ? "descartado"
+        : dispatchResult.sent
+          ? "mensagem enviada"
+          : dispatchResult.skippedNoTarget
+            ? "envio pendente (OUTREACH_WEBHOOK_URL não configurado)"
+            : `falha no envio (${dispatchResult.error || "erro"})`;
+
       rt.currentTask = `Próxima selecionada pelo Enzo (Sim/Não): ${nextQueueItem.company_name}`;
       rt.nextTask = followingItem
         ? `Após esta decisão, apresentar: ${followingItem.company_name}`
         : "Pesquisar novo lote de empresas externas";
       rt.lastReply = approved
-        ? wasConflict
-          ? `Aprovado (Sim): "${companyName}" já constava registado (sem duplicar). Próxima empresa selecionada: ${nextQueueItem.company_name}.`
-          : `Aprovado (Sim): "${companyName}" registado. Próxima empresa selecionada: ${nextQueueItem.company_name}.`
-        : `Marcado (Não): "${companyName}" descartado. Próxima empresa selecionada: ${nextQueueItem.company_name}.`;
-      rt.lastError = null;
+        ? `Aprovado (Sim): ${regPart}; ${sendPart}. Próxima empresa selecionada: ${nextQueueItem.company_name}.`
+        : `Marcado (Não): "${companyName}" ${sendPart}. Próxima empresa selecionada: ${nextQueueItem.company_name}.`;
+      rt.lastError =
+        approved && !dispatchResult.sent && !dispatchResult.skippedNoTarget
+          ? dispatchResult.error || null
+          : null;
 
       return NextResponse.json(
         {
           ok: true,
           approved,
           conflict: wasConflict,
-          savedItem: approved ? outboundPayload : null,
+          messageSent: dispatchResult.sent,
+          dispatch: dispatchResult,
+          savedItem: approved
+            ? {
+                ...outboundPayload,
+                status: dispatchResult.sent ? "contacted" : normalizedStatus,
+              }
+            : null,
           queueItem: nextQueueItem,
           upcomingQueueItem: followingItem,
           queuePosition: `${rt.queueIndex + 1}/${rt.queue.length}`,
           currentTask: rt.currentTask,
           nextTask: rt.nextTask,
           reply: rt.lastReply,
+          ...(rt.lastError ? { warning: rt.lastError } : {}),
         },
         { status: 200 }
       );
