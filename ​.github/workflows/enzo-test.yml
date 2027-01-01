@@ -1,0 +1,9 @@
+name: Enzo Test
+on:
+  workflow_dispatch:
+jobs:
+  test-enzo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Chamar Enzo
+        run: curl -sS -i -X POST "${{ secrets.ENZO_CRON_URL }}" -H "Authorization: Bearer ${{ secrets.ENZO_CRON_SECRET }}" -H "Content-Type: application/json"
