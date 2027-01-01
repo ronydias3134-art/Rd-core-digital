@@ -11,6 +11,10 @@ jobs:
     steps:
       - name: Chamar endpoint do Enzo
         run: |
-          curl -sf -X POST "${{ secrets.ENZO_CRON_URL }}" \
-            -H "Authorization: Bearer ${{ secrets.ENZO_CRON_SECRET }}" \
-            -H "Content-Type: application/json"
+          status=$(curl -s -o /tmp/enzo_resp.txt -w "%{http_code}" -X POST "${{ secrets.ENZO_CRON_URL }}" -H "Authorization: Bearer ${{ secrets.ENZO_CRON_SECRET }}" -H "Content-Type: application/json")
+          echo "HTTP_STATUS=$status"
+          cat /tmp/enzo_resp.txt
+          echo ""
+          if [ "$status" -ge 400 ]; then
+            exit 1
+          fi
